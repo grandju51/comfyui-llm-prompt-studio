@@ -42,7 +42,8 @@ import traceback
 import urllib.error
 import urllib.request
 
-from .prompt_templates import TEMPLATE_ORDER, get_template
+from .ideogram4_json import tidy_caption
+from .prompt_templates import IDEOGRAM4_JSON_CARDS, TEMPLATE_ORDER, get_template
 
 # Module-level chat history store: { node_unique_id: [ {role, content}, ... ] }
 # Only the text turns are kept (images are sent only for the current run).
@@ -2430,6 +2431,25 @@ class LLMPromptStudio:
                 story_note = ("the answer did not follow the [SHEET]/[PROMPT] "
                               "layout; the sheet was left as it was")
                 print("[LLMPromptStudio] story mode: " + story_note)
+
+        # 8ter) Ideogram 4 reads one JSON layout with a fixed key order; a local
+        #    LLM fences it, pretty-prints it, keeps the aspect_ratio key. Put it
+        #    back in the trained form - see ideogram4_json.py. An answer with no
+        #    JSON in it goes on as written: guessing would hide the problem.
+        keep_boxes = IDEOGRAM4_JSON_CARDS.get(target_model)
+        if keep_boxes is not None:
+            try:
+                cleaned, ratio, notes = tidy_caption(cleaned, keep_boxes)
+                if ratio:
+                    print("[LLMPromptStudio] Ideogram 4: caption planned for %s - "
+                          "give the latent that aspect ratio" % ratio)
+                for note in notes:
+                    print("[LLMPromptStudio] Ideogram 4: " + note)
+            except ValueError as e:
+                print("[LLMPromptStudio] Ideogram 4: no valid JSON caption in the "
+                      "answer (%s); passed on as written%s" % (
+                          e, " - it was cut at max_tokens" if finish == "length"
+                          else ""))
 
         # 8bis) a real prompt: it is what a later offline run falls back on.
         _remember_prompt(last_key, cleaned)

@@ -11,7 +11,9 @@ It ships with editable, ready-to-use prompt "cards" for:
 prompts),
 **MOSS-Image** (*text to image*),
 **FLUX.2 Klein (9B)**,
-**Krea 2 (Krea AI)**, **Ideogram**, **LTX-2 / LTX 2.3**, **Wan 2.2**,
+**Krea 2 (Krea AI)**, **Ideogram** (plain text) and **Ideogram 4** (two JSON
+cards: *caption* and *layout* with boxes and colour palettes),
+**LTX-2 / LTX 2.3**, **Wan 2.2**,
 **MiniMax H3 / Hailuo 3** (one card per base task — *text to video*, *first
 frame*, *first and last frame*, *last frame* — plus *normal*, *ref* and *edit*),
 **ACE-Step 1.5 XL** and **YuE2** (a *style* card and a *lyrics* card each, to
@@ -463,6 +465,35 @@ vllm serve Qwen/Qwen3-8B --port 8000          # add --api-key YOURKEY if you wan
   node below. The node says so instead, naming `finish_reason = length` when
   that is what happened, and puts the reasoning it did get on `raw_response`.
   Raise `max_tokens`, drop to a lower effort level, or turn thinking off.
+- **Ideogram 4 (4.0, 4.6 Dev, hosted 4.5 / 4.6) reads JSON, not sentences.**
+  It was trained on JSON captions only; a plain sentence fed to the local model
+  renders poorly and trips its safety filter. Pick one of the two
+  `Ideogram 4 - JSON …` cards and wire `prompt` to the Ideogram 4 text encoder
+  (Magic Prompt **off** on ideogram.ai: the JSON is already the expanded
+  prompt).
+  - **JSON caption (official magic prompt)** — for most images. The LLM plans
+    the scene with boxes and the node removes them, as Ideogram's own pipeline
+    does by default: the model places things itself.
+  - **JSON layout (bbox, colour palette)** — for posters, covers, labels, a logo
+    in a corner: every element keeps its box (`[y_min, x_min, y_max, x_max]`,
+    0–1000 from the top-left), positions you name are binding ("title across the
+    top", "logo bottom right"), and `style_description` carries the medium, the
+    lighting and up to 16 hex colours (5 per element). Paste a caption drawn in
+    KJNodes' **Ideogram 4 Prompt Builder KJ** and the LLM keeps your boxes, text
+    and colours and fills in the rest.
+  - **The aspect ratio is yours to give.** Boxes are fractions of the frame, so
+    put the ratio in the idea (`16:9`, `2:3`, `1024x1536`) and give the latent
+    the same one; the console prints the ratio the LLM planned for. The node
+    drops the `aspect_ratio` key itself, as Ideogram's code does.
+  - **The node tidies the answer**: ```` ```json ```` fences and chatter around it
+    go, keys are put in the trained order (the model reads key order), colours
+    become uppercase `#RRGGBB`, boxes are clamped to 0–1000 and put the right
+    way round, unknown keys are dropped, and the whole is minified with accents
+    kept as they are. An answer with no JSON in it goes on as written, with a
+    note in the console.
+  - The card is long (Ideogram's own prompt, about 7,000 tokens): keep thinking
+    **off**, as Ideogram runs it, and raise `max_tokens` for a poster with a lot
+    of text.
 - **min_p** is sent as a top-level field (supported by LM Studio/llama.cpp and
   vLLM). `0.0` disables it. A common setup is `min_p = 0.05-0.1` with
   `top_p = 1.0` so min-p does the filtering.
@@ -686,7 +717,22 @@ servers whose model names don't contain "deepseek".
   language, 40–120 words, no weight syntax).
 - Krea 2 (Krea AI) — Krea's own foundation model: aesthetic-first, art-directed
   look, handles photo + non-photo styles, quoted short text (fal / Krea docs).
-- Ideogram — official docs (plain prose, quoted text for rendering).
+- Ideogram (plain text) — official docs (plain prose, quoted text for
+  rendering), for v2/v3 and for ideogram.ai with Magic Prompt on.
+- Ideogram 4 (both JSON cards) — Ideogram's **own magic prompt**, the system
+  prompt their `run_inference.py` sends to an LLM:
+  [`magic_prompt_system_prompts/v1.txt`](https://github.com/ideogram-oss/ideogram4/blob/main/src/ideogram4/magic_prompt_system_prompts/v1.txt)
+  (Apache-2.0), word for word. The model was trained on these captions. The
+  **caption** card is that prompt as Ideogram runs it, boxes removed afterwards
+  (`strip_bboxes=True` is their default). The **layout** card changes the
+  passages that keep style out of the JSON and adds the rest of the trained
+  schema from
+  [`docs/prompting.md`](https://github.com/ideogram-oss/ideogram4/blob/main/docs/prompting.md)
+  and [docs.ideogram.ai → JSON prompting](https://docs.ideogram.ai/prompting/json-prompting):
+  `style_description` (exactly one of `photo` / `art_style`, strict key order)
+  and colour palettes. The tidying follows the key orders and limits of their
+  `caption_verifier.py`; Ideogram's three documented captions pass through it
+  unchanged.
 - LTX-2 / LTX 2.3 — Lightricks LTX prompting guide (4–8 sentences,
   subject→action→camera→lighting, motion verbs).
 - Wan 2.2 — Wan prompting guides (subject→motion→camera→scene, front-loaded).
