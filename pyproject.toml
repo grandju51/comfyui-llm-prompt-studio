@@ -1,0 +1,20 @@
+[project]
+name = "llm-prompt-studio"
+description = "Turns your idea into a prompt written for one image, video or music model, with a local LLM (LM Studio or vLLM). Cards for Qwen-Image, FLUX.2 Klein, Krea 2, Ideogram 4, MiniMax H3, Wan 2.2, LTX-2, Anima, Illustrious, SDXL and more."
+version = "1.0.0"
+license = { file = "LICENSE" }
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+classifiers = ["Operating System :: OS Independent"]
+
+[project.urls]
+Repository = "https://github.com/grandju51/comfyui-llm-prompt-studio"
+Documentation = "https://github.com/grandju51/comfyui-llm-prompt-studio#readme"
+"Bug Tracker" = "https://github.com/grandju51/comfyui-llm-prompt-studio/issues"
+
+# For registry.comfy.org. PublisherId is the name after the @ on your profile
+# page there; until it is filled in, the pack only installs from GitHub.
+[tool.comfy]
+PublisherId = ""
+DisplayName = "LLM Prompt Studio"

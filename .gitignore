@@ -21,7 +21,10 @@ Thumbs.db
 # Logs
 *.log
 
-# Last prompt of each node, kept for when the LLM is offline
+# What the node remembers when it is not run by ComfyUI (API keys included)
+data/
+
+# The same, where older versions kept it
 last_prompts.json
 last_prompts.json.tmp
 sequences.json

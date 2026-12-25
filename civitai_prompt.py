@@ -18,6 +18,10 @@ Civitai ComfyUI exports additionally stash a small JSON blob under
 workflow['extra']['extraMetadata'] with explicit 'prompt' / 'negativePrompt'
 keys - that is the most reliable source when present.
 
+An image made with coco (LLMPromptStudio) also has a 'coco' text: the final
+prompt, as the LLM wrote it. The graph alone only holds the idea typed on the
+node.
+
 IMPORTANT: a ComfyUI IMAGE is a decoded pixel tensor and carries NO metadata.
 The prompt can only be recovered from the FILE, which is why the node here is
 a loader (it reads the file itself) rather than something you plug an IMAGE
@@ -28,6 +32,8 @@ import json
 import os
 import re
 
+from .tags import NEGATIVE_PRESETS, join_negatives
+
 # Keys that start the A1111 settings line ("Steps: 20, Sampler: ...").
 _A1111_PARAM_LINE = re.compile(
     r"^(Steps|Sampler|Schedule type|CFG scale|Seed|Size|Model hash|Model|"
@@ -37,19 +43,23 @@ _A1111_PARAM_LINE = re.compile(
     re.MULTILINE,
 )
 
-# class_type substrings that own a 'positive' conditioning input.
-_SAMPLER_HINTS = ("KSampler", "SamplerCustom", "CFGGuider", "BasicGuider",
-                  "SamplerCustomAdvanced")
+# class_type substrings of the nodes a prompt ends up in.
+_SAMPLER_HINTS = ("KSampler", "SamplerCustom", "Guider")
 
-# Nodes that pass conditioning through; we recurse into these inputs.
-_COND_PASSTHROUGH_INPUTS = (
-    "conditioning", "conditioning_1", "conditioning_to", "conditioning_from",
-    "positive", "cond", "base_conditioning",
-)
+# How those nodes call the prompt to follow, best first: BasicGuider has a plain
+# "conditioning", DualCFGGuider numbers them.
+_POSITIVE_INPUTS = ("positive", "conditioning", "cond1")
 
-# Widget/input names that hold the actual prompt string.
-_TEXT_INPUTS = ("text", "text_g", "text_l", "prompt", "string", "value",
-                "populated_text", "wildcard_text")
+# Widget/input names that hold the actual prompt string. t5xxl before clip_l:
+# the Flux and SD3 encoders have both, and the long text is in the first.
+_TEXT_INPUTS = ("text", "prompt", "t5xxl", "text_g", "text_l", "clip_g", "clip_l",
+                "string", "value", "populated_text", "wildcard_text", "tags")
+
+# Inputs no prompt comes through, for when a node names its text some other way.
+_NOT_TEXT = {"clip", "model", "vae", "image", "images", "pixels", "mask", "latent",
+             "latent_image", "samples", "noise", "sigmas", "sampler", "guider",
+             "control_net", "clip_vision", "clip_vision_output", "audio", "video",
+             "negative"}
 
 # A1111-style network tags: <lora:name:1>, <lyco:name:0.8:0.5>, <hypernet:x:1>.
 # The weight part is free-form (several numbers, or none at all), so anything
@@ -63,6 +73,9 @@ ON_FAILURE_MODES = ["empty string", "error message"]
 
 
 # --------------------------------------------------------------- raw metadata
+_COMFY_EXIF = re.compile(r"^(\w+):\s*(\{.*)$", re.S)
+
+
 def read_raw_metadata(path: str) -> dict:
     """Return every text-ish metadata field found in the image file."""
     from PIL import Image
@@ -84,12 +97,37 @@ def read_raw_metadata(path: str) -> dict:
                 if txt:
                     out.setdefault("parameters", txt)
                     out["UserComment"] = txt
-            desc = exif.get(0x010E)     # ImageDescription
-            if isinstance(desc, str) and desc.strip():
-                out.setdefault("ImageDescription", desc)
+            # ComfyUI's own WEBP: one "name:{json}" per tag, going down from
+            # Model - so ImageDescription may well be one of them.
+            for tag in range(0x0110, 0x00FF, -1):
+                val = exif.get(tag)
+                m = _COMFY_EXIF.match(val) if isinstance(val, str) else None
+                if m:
+                    out.setdefault(m.group(1), m.group(2))
+                elif tag == 0x010E and isinstance(val, str) and val.strip():
+                    out.setdefault("ImageDescription", val)
         except Exception:
             pass
     return out
+
+
+def _decode_utf16(body: bytes) -> str:
+    """The spec says UCS-2 but not in which byte order, and writers disagree.
+
+    Read the wrong way round, English comes out as Chinese characters - valid
+    ones, so counting decoding errors tells nothing. What does is where the zero
+    bytes are: a Latin letter has one, before it (big endian) or after it.
+    """
+    if body[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return body.decode("utf-16", errors="replace")
+    if b"\x00" not in body:
+        try:
+            return body.decode("utf-8")      # some tools write that instead
+        except UnicodeDecodeError:
+            pass
+    before, after = body[0::2].count(0), body[1::2].count(0)
+    return body.decode("utf-16-le" if after > before else "utf-16-be",
+                       errors="replace")
 
 
 def _decode_user_comment(raw) -> str:
@@ -100,18 +138,7 @@ def _decode_user_comment(raw) -> str:
         return ""
     head, body = raw[:8], raw[8:]
     if head.startswith(b"UNICODE"):
-        # Spec says UCS-2; endianness varies by writer, so try both and keep
-        # whichever yields fewer replacement characters.
-        best, best_bad = "", None
-        for enc in ("utf-16-be", "utf-16-le"):
-            try:
-                s = body.decode(enc, errors="replace")
-            except Exception:
-                continue
-            bad = s.count("�")
-            if best_bad is None or bad < best_bad:
-                best, best_bad = s, bad
-        return best.rstrip("\x00")
+        return _decode_utf16(body).rstrip("\x00")
     if head.startswith(b"ASCII"):
         return body.decode("ascii", errors="replace").rstrip("\x00")
     for enc in ("utf-8", "utf-16-be", "latin-1"):
@@ -183,53 +210,98 @@ def parse_civitai_extra(workflow_json: str):
 
 
 # ----------------------------------------------------------- ComfyUI API graph
-def _resolve_text(api: dict, node_id, seen=None):
-    """Walk the graph from a conditioning link and return its prompt text."""
-    if seen is None:
-        seen = set()
-    key = str(node_id)
-    if key in seen or key not in api:
-        return ""
-    seen.add(key)
+def _is_link(value) -> bool:
+    return (isinstance(value, list) and len(value) == 2
+            and isinstance(value[0], (str, int)) and isinstance(value[1], int))
 
-    node = api[key]
-    inputs = node.get("inputs", {}) or {}
 
-    # Direct text widget on this node (CLIPTextEncode and friends).
-    for name in _TEXT_INPUTS:
-        if name in inputs:
-            val = inputs[name]
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-            # The widget is itself wired to another node (primitive, concat...).
-            if isinstance(val, list) and val:
-                got = _resolve_text(api, val[0], seen)
+class _Graph:
+    """A ComfyUI graph in API form, read backwards from the sampler."""
+
+    def __init__(self, api: dict, coco: dict):
+        self.api = {str(k): n for k, n in api.items() if isinstance(n, dict)}
+        self.coco = coco
+        self.idea_only = False      # a coco prompt was found, but only its idea
+        self._known = {}
+
+    def inputs(self, nid) -> dict:
+        return self.api[nid].get("inputs") or {}
+
+    def kind(self, nid) -> str:
+        return str(self.api[nid].get("class_type", ""))
+
+    def text(self, value) -> str:
+        """The prompt behind an input: typed there, or made further up."""
+        if isinstance(value, str):
+            return value.strip()
+        if not _is_link(value) or str(value[0]) not in self.api:
+            return ""
+        key = (str(value[0]), value[1])
+        if key not in self._known:
+            self._known[key] = ""       # stops a loop
+            self._known[key] = self._made_by(*key)
+        return self._known[key]
+
+    def _made_by(self, nid, slot) -> str:
+        kind, inputs = self.kind(nid), self.inputs(nid)
+        if kind == "LLMPromptStudio":
+            return self._written_by_coco(nid, slot, inputs)
+        if kind == "LLMNegativePrompt":
+            source = inputs.get("raw_response")
+            written = (self.coco.get(str(source[0])) or {} if _is_link(source) else {})
+            return join_negatives(
+                NEGATIVE_PRESETS.get(str(inputs.get("preset")), ""),
+                self.text(inputs.get("extra")), str(written.get("negative") or ""))
+        if "ZeroOut" in kind:
+            return ""                   # an empty negative, made from the positive
+        if "string_a" in inputs and "string_b" in inputs:
+            glue = inputs.get("delimiter")
+            parts = [self.text(inputs["string_a"]), self.text(inputs["string_b"])]
+            return (glue if isinstance(glue, str) else "").join(
+                p for p in parts if p).strip()
+        if _is_link(inputs.get("positive")) and "negative" in inputs:
+            # Hands on both (ControlNet...): the output says which one is meant.
+            return self.text(inputs["negative" if slot == 1 else "positive"])
+        for name in _TEXT_INPUTS:
+            got = self.text(inputs.get(name))
+            if got:
+                return got
+        for name, value in inputs.items():
+            if _is_link(value) and name not in _NOT_TEXT:
+                got = self.text(value)
                 if got:
                     return got
+        return ""
 
-    # Conditioning passthrough (ControlNet, ConditioningCombine, LoRA hooks...).
-    for name in _COND_PASSTHROUGH_INPUTS:
-        val = inputs.get(name)
-        if isinstance(val, list) and val:
-            got = _resolve_text(api, val[0], seen)
-            if got:
-                return got
+    def _written_by_coco(self, nid, slot, inputs) -> str:
+        if slot in (1, 2):
+            return ""                   # raw_response, story_sheet: no prompt
+        note = self.coco.get(nid) or {}
+        got = (note.get("prompt") if slot == 0
+               else (note.get("prompts") or {}).get(str(slot - 1)))
+        if got:
+            return str(got)
+        self.idea_only = True
+        return self.text(inputs.get("user_prompt"))
 
-    # Last resort: any linked input at all.
-    for val in inputs.values():
-        if isinstance(val, list) and val and isinstance(val[0], (str, int)):
-            got = _resolve_text(api, val[0], seen)
-            if got:
-                return got
-    return ""
+    def above(self, value, seen=None) -> set:
+        """Every node behind an input."""
+        seen = set() if seen is None else seen
+        if _is_link(value) and str(value[0]) in self.api and str(value[0]) not in seen:
+            seen.add(str(value[0]))
+            for v in self.inputs(str(value[0])).values():
+                self.above(v, seen)
+        return seen
 
 
-def parse_comfy_api(prompt_json: str):
-    """Extract (positive, negative) from a ComfyUI API-format prompt graph.
+def parse_comfy_api(prompt_json: str, coco: dict = None):
+    """Extract (positive, negative, label) from a ComfyUI API-format graph.
 
-    The positive prompt is found by following the sampler's 'positive' link,
+    The positive prompt is found by following what the sampler calls positive,
     which is the only reliable way to tell it apart from the negative one -
-    picking "the first CLIPTextEncode" often lands on the negative.
+    picking "the first CLIPTextEncode" often lands on the negative. When that
+    path leads to a text no one saved (another LLM node, say), the positive stays
+    empty: the negative is never handed over in its place.
     """
     try:
         api = json.loads(prompt_json)
@@ -237,37 +309,40 @@ def parse_comfy_api(prompt_json: str):
         return None
     if not isinstance(api, dict):
         return None
+    g = _Graph(api, coco or {})
 
     pos = neg = ""
-    for _nid, node in api.items():
-        if not isinstance(node, dict):
-            continue
-        ct = str(node.get("class_type", ""))
-        if not any(h in ct for h in _SAMPLER_HINTS):
-            continue
-        inputs = node.get("inputs", {}) or {}
-        p, n = inputs.get("positive"), inputs.get("negative")
-        if isinstance(p, list) and p and not pos:
-            pos = _resolve_text(api, p[0])
-        if isinstance(n, list) and n and not neg:
-            neg = _resolve_text(api, n[0])
+    samplers = [n for n in g.api if any(h in g.kind(n) for h in _SAMPLER_HINTS)]
+    # Then whatever else takes a positive: detailers, upscalers...
+    others = [n for n in g.api if n not in samplers and _is_link(
+        g.inputs(n).get("positive"))]
+    for nid in samplers + others:
+        inputs = g.inputs(nid)
+        for name in _POSITIVE_INPUTS:
+            if not pos and _is_link(inputs.get(name)):
+                pos = g.text(inputs[name])
+        neg = neg or g.text(inputs.get("negative") if _is_link(
+            inputs.get("negative")) else "")
         if pos:
             break
 
-    # No sampler found (or nothing wired): fall back to any text encoder.
     if not pos:
-        for _nid, node in api.items():
-            if not isinstance(node, dict):
-                continue
-            if "CLIPTextEncode" in str(node.get("class_type", "")):
-                t = (node.get("inputs", {}) or {}).get("text")
-                if isinstance(t, str) and t.strip():
-                    pos = t.strip()
+        # No sampler known here: any text encoder that feeds no negative.
+        negative_side = set()
+        for nid in g.api:
+            negative_side |= g.above(g.inputs(nid).get("negative"))
+        for nid in g.api:
+            if "TextEncode" in g.kind(nid) and nid not in negative_side:
+                pos = g.text([nid, 0])
+                if pos:
                     break
 
     if not pos and not neg:
         return None
-    return pos, neg
+    label = "comfyui prompt graph"
+    if g.idea_only:
+        label += ", the idea typed on coco (this image does not hold the final prompt)"
+    return pos, neg, label
 
 
 def parse_comfy_workflow(workflow_json: str):
@@ -302,8 +377,6 @@ def parse_comfy_workflow(workflow_json: str):
             neg = txt
         elif not pos and "neg" not in title:
             pos = txt
-    if not pos:
-        pos = texts[0][1]
     return pos, neg
 
 
@@ -337,6 +410,15 @@ def remove_network_tags(text: str) -> str:
 
 
 # ------------------------------------------------------------------ public API
+def _coco_notes(block) -> dict:
+    """{node id: {"prompt": ..., "negative": ..., "prompts": {...}}}, or {}."""
+    try:
+        nodes = json.loads(block)["nodes"]
+        return {str(k): v for k, v in nodes.items() if isinstance(v, dict)}
+    except Exception:
+        return {}
+
+
 def extract_prompts(path: str):
     """Return (positive, negative, source_label, raw_metadata_text).
 
@@ -369,11 +451,23 @@ def extract_prompts(path: str):
             if pos or neg:
                 return pos, neg, "a1111 (%s)" % key, raw_dump
 
-    # 3) ComfyUI API graph, followed from the sampler's positive link.
-    for block in json_blocks:
-        got = parse_comfy_api(block)
-        if got:
-            return got[0], got[1], "comfyui prompt graph", raw_dump
+    # 3) ComfyUI API graph, followed from the sampler's positive link, with the
+    #    final prompts coco left in the image.
+    coco = _coco_notes(meta.get("coco"))
+    best = None
+    for key, block in meta.items():
+        got = parse_comfy_api(block, coco) if key != "coco" and \
+            block.lstrip()[:1] == "{" else None
+        if got and got[0]:
+            return got[0], got[1], got[2], raw_dump
+        best = best or got
+    if len(coco) == 1:
+        note = next(iter(coco.values()))
+        if note.get("prompt"):
+            return (str(note["prompt"]), str(note.get("negative") or ""),
+                    "coco", raw_dump)
+    if best:
+        return "", best[1], best[2] + ", negative only", raw_dump
 
     # 4) ComfyUI UI graph (widget values only).
     for block in json_blocks:
@@ -505,7 +599,7 @@ class CivitaiPromptLoader:
             print(msg)
             empty = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
             return (empty, torch.zeros((1, 64, 64), dtype=torch.float32),
-                    msg, "", "")
+                    msg if on_failure == "error message" else "", "", "")
 
         # --- metadata first (must read the FILE, a tensor has none) ---
         try:

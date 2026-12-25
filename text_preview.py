@@ -13,10 +13,9 @@ what the model will see":
                 model that will read the prompt
 """
 
-import json
 import re
-import urllib.error
-import urllib.request
+
+from .llm_server import post_json, server_root
 
 TOKENIZERS = [
     "auto",
@@ -27,8 +26,11 @@ TOKENIZERS = [
     "LLM server /tokenize (vLLM)",
 ]
 
-# A CLIP chunk is 77 slots, 75 of which are usable text.
+# A CLIP chunk is 77 slots, 75 of which are usable text. That is how CLIP-L,
+# CLIP-G and CLIP-H read; the T5, Qwen or Gemma of newer models take a long
+# prompt whole, although ComfyUI plugs them into the same CLIP socket.
 CLIP_CHUNK = 75
+_CHUNKED = {"l", "g", "h"}
 
 _TIKTOKEN_CACHE = {}
 
@@ -92,8 +94,8 @@ def _chunk_core(chunk, pad=None):
     return ids[:end]
 
 
-def _clip_tokens(clip, text: str) -> int:
-    """Count the real tokens of a connected CLIP, whatever its flavour.
+def _clip_tokens(clip, text: str):
+    """(tokens, read in chunks of 75) for a connected CLIP, whatever its flavour.
 
     clip.tokenize() pads every chunk to 77 and wraps it in start/end markers,
     and which markers depends on the encoder (CLIP-L pads with its end token,
@@ -119,7 +121,7 @@ def _clip_tokens(clip, text: str) -> int:
         for chunk in chunks:
             total += max(0, len(_chunk_core(chunk, pad)) - overhead)
         best = max(best, total)
-    return best
+    return best, bool(full) and set(full) <= _CHUNKED
 
 
 def _server_tokens(text: str, base_url: str, api_key: str, model: str,
@@ -130,25 +132,17 @@ def _server_tokens(text: str, base_url: str, api_key: str, model: str,
         raise RuntimeError("base_url is empty")
 
     urls = [base + "/tokenize"]
-    if base.endswith("/v1"):
-        urls.append(base[: -len("/v1")] + "/tokenize")
+    if server_root(base) != base:
+        urls.append(server_root(base) + "/tokenize")
 
     payload = {"prompt": text}
     if model and model.strip():
         payload["model"] = model.strip()
 
-    headers = {"Content-Type": "application/json"}
-    if api_key and api_key.strip():
-        headers["Authorization"] = "Bearer " + api_key.strip()
-
     last = None
     for url in urls:
-        req = urllib.request.Request(
-            url, data=json.dumps(payload).encode("utf-8"),
-            headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            data = post_json(url, payload, api_key, timeout)
         except Exception as e:  # try the next spelling of the URL
             last = e
             continue
@@ -158,7 +152,7 @@ def _server_tokens(text: str, base_url: str, api_key: str, model: str,
             toks = data.get("tokens")
             if isinstance(toks, list):
                 return len(toks)
-        last = RuntimeError("unexpected answer: " + json.dumps(data)[:200])
+        last = RuntimeError("unexpected answer: " + str(data)[:200])
     raise RuntimeError(str(last) if last else "no /tokenize endpoint")
 
 
@@ -171,7 +165,7 @@ def _has_tiktoken() -> bool:
 
 
 def _count(text, method, clip, base_url, api_key, model):
-    """Return (count, label, warning)."""
+    """Return (count, label, warning, read in chunks of 75)."""
     if method == "auto":
         if clip is not None:
             method = "CLIP (connected)"
@@ -182,22 +176,27 @@ def _count(text, method, clip, base_url, api_key, model):
 
     try:
         if method == "CLIP (connected)":
-            return _clip_tokens(clip, text), "CLIP", None
+            count, chunked = _clip_tokens(clip, text)
+            return count, "CLIP", None, chunked
         if method.startswith("tiktoken o200k"):
-            return _tiktoken_tokens(text, "o200k_base"), "tiktoken o200k_base", None
+            return (_tiktoken_tokens(text, "o200k_base"), "tiktoken o200k_base",
+                    None, False)
         if method.startswith("tiktoken cl100k"):
-            return _tiktoken_tokens(text, "cl100k_base"), "tiktoken cl100k_base", None
+            return (_tiktoken_tokens(text, "cl100k_base"), "tiktoken cl100k_base",
+                    None, False)
         if method.startswith("LLM server"):
             return (_server_tokens(text, base_url, api_key, model),
-                    "server /tokenize", None)
+                    "server /tokenize", None, False)
     except ImportError:
         return (_estimate_tokens(text), "estimate",
-                "tiktoken is not installed (pip install tiktoken) - estimated instead")
+                "tiktoken is not installed (pip install tiktoken) - estimated "
+                "instead", False)
     except Exception as e:
         return (_estimate_tokens(text), "estimate",
-                "%s failed (%s) - estimated instead" % (method.split(" (")[0], e))
+                "%s failed (%s) - estimated instead" % (method.split(" (")[0], e),
+                False)
 
-    return _estimate_tokens(text), "estimate", None
+    return _estimate_tokens(text), "estimate", None, False
 
 
 def _report(text, count, label, warning, token_limit, clip_chunks):
@@ -261,7 +260,9 @@ class LLMTextTokenPreview:
             "optional": {
                 "clip": ("CLIP", {
                     "tooltip": "Connect the CLIP of your image model to count the "
-                               "tokens it will actually see (75 per chunk).",
+                               "tokens it will actually see. For the encoders that "
+                               "read by chunks of 75 (SD1.5, SDXL), the report "
+                               "says how many chunks that makes.",
                 }),
                 "base_url": ("STRING", {
                     "default": "http://localhost:1234/v1",
@@ -269,7 +270,10 @@ class LLMTextTokenPreview:
                                "the generator node. vLLM serves /tokenize; LM Studio "
                                "does not, and falls back to the estimate.",
                 }),
-                "api_key": ("STRING", {"default": "lm-studio"}),
+                "api_key": ("STRING", {"default": "lm-studio",
+                    "tooltip": "Only for 'LLM server /tokenize'. Kept on this "
+                               "computer like the one of the generator node: never "
+                               "in the workflow nor in the images."}),
                 "model": ("STRING", {
                     "default": "",
                     "tooltip": "Only for 'LLM server /tokenize'. Empty = the server "
@@ -285,9 +289,9 @@ class LLMTextTokenPreview:
     def preview(self, text, tokenizer, token_limit, clip=None,
                 base_url="", api_key="", model=""):
         text = "" if text is None else str(text)
-        count, label, warning = _count(text, tokenizer, clip, base_url, api_key, model)
-        report = _report(text, count, label, warning, int(token_limit),
-                         clip_chunks=(label == "CLIP"))
+        count, label, warning, chunked = _count(text, tokenizer, clip, base_url,
+                                                api_key, model)
+        report = _report(text, count, label, warning, int(token_limit), chunked)
         return {
             "ui": {"text": [text], "info": [report]},
             "result": (text, count, report),

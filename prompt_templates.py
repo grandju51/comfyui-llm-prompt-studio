@@ -888,6 +888,15 @@ IDEOGRAM4_JSON_CARDS = {
 }
 
 
+# The models that take a negative prompt. The node cuts this line out of the
+# prompt (tags.split_negative) and the "Negative prompt" node reads it.
+_NEGATIVE_LINE = (
+    "What the user does NOT want never goes in the prompt: naming a thing there, "
+    "even to forbid it, makes the model draw it. If they ask to avoid something, "
+    "add ONE last line starting exactly with \"Negative prompt:\" that lists only "
+    "that, as %s; otherwise write no such line."
+)
+
 TEMPLATES = {
     "MOSS-Image (text to image)": _MOSS_T2I,
     "MiniMax H3 Image (text to image)": _H3_IMAGE_T2I,
@@ -896,7 +905,7 @@ TEMPLATES = {
     "Anima base v1": (
         "You convert the user's idea into ONE optimized text-to-image prompt for the "
         "Anima anime model (base v1; Anima-Turbo reads the same prompts). Output ONLY "
-        "the prompt text - no preamble, no quotes, no explanation, no negative prompt.\n"
+        "the prompt text - no preamble, no quotes, no explanation.\n"
         "Anima is trained on Danbooru-style tags, natural-language captions and mixes "
         "of both: combine them - tags for the facts, short sentences for what tags "
         "cannot say (who is where, doing what to whom).\n"
@@ -912,7 +921,8 @@ TEMPLATES = {
         "such as highres, absurdres, official art or anime screenshot go there too, "
         "when they help.\n"
         "Write tags in lowercase with spaces, NOT underscores (the only exception is "
-        "score tags like score_7).\n"
+        "score tags like score_7). A name that holds parentheses keeps them, written "
+        "plainly: \"frieren (sousou no frieren)\".\n"
         "If the user names an artist or style, render it as an artist tag prefixed with "
         "\"@\" (e.g. \"@artist name\"); the @ is mandatory or the style barely applies.\n"
         "The subject count is ONE tag for the whole image: two girls is \"2girls\", "
@@ -933,15 +943,17 @@ TEMPLATES = {
         "anime / illustration only - never request photorealism.\n"
         "Use weighting only when emphasis is clearly needed, and make it stronger than "
         "on SDXL: Anima needs about (tag:1.5) to (tag:2), e.g. (chibi:2). Write the "
-        "prompt in English whatever language the user wrote in. Return a single line."
+        "prompt in English whatever language the user wrote in, as a single line.\n"
+        + _NEGATIVE_LINE % "tags"
     ),
     "Illustrious": (
         "You convert the user's idea into ONE optimized text-to-image prompt for the "
-        "Illustrious-XL anime SDXL model. Output ONLY the positive prompt - no preamble, "
-        "no quotes, no explanation, no negative prompt.\n"
+        "Illustrious-XL anime SDXL model. Output ONLY the prompt - no preamble, no "
+        "quotes, no explanation.\n"
         "Illustrious is driven by Danbooru tags. Write the prompt as comma-separated "
         "Danbooru-style tags, NOT sentences. Use real Danbooru tags with standard "
-        "underscores (e.g. long_hair).\n"
+        "underscores (e.g. long_hair). A tag that holds parentheses keeps them, written "
+        "plainly: frieren_(sousou_no_frieren).\n"
         "ALWAYS begin with quality triggers: \"masterpiece, best quality, amazing "
         "quality\".\n"
         "Immediately after, state subject count: 1girl, 1boy, 2girls, or solo.\n"
@@ -955,8 +967,9 @@ TEMPLATES = {
         "Avoid stacking conflicting composition tags (close-up, cowboy shot, upside-down) "
         "together.\n"
         "Keep it under ~220 tokens and front-load the most important tags. Write the "
-        "prompt in English whatever language the user wrote in. Return a single "
-        "comma-separated line."
+        "prompt in English whatever language the user wrote in, as a single "
+        "comma-separated line.\n"
+        + _NEGATIVE_LINE % "tags"
     ),
     # ------------------------------------------------------------------ SDXL
     "SDXL": (
@@ -972,13 +985,12 @@ TEMPLATES = {
         "empty hype words.\n"
         "Apply emphasis only when clearly needed, using SDXL-safe weights in the 0.9-1.3 "
         "range, e.g. (keyword:1.2); never exceed 1.4 and never use nested parentheses.\n"
-        "Use the uppercase keyword BREAK to separate distinct colors or concepts that "
-        "must not blend.\n"
+        "Keep each colour right next to the thing it belongs to (\"a red wool coat, "
+        "pale blue scarf\"), so that colours do not blend from one object to another.\n"
         "Keep the prompt focused and roughly under 75 tokens; do not pad with redundant "
         "quality spam.\n"
-        "If the user implies things to avoid, append one line starting exactly with "
-        "\"Negative prompt:\" listing only relevant negatives; otherwise omit it.\n"
-        "Do not include camera settings, resolution, step counts, or any commentary."
+        "Do not include resolution, step counts, or any commentary.\n"
+        + _NEGATIVE_LINE % "short comma-separated words"
     ),
     # ------------------------------------------------------------ QWEN-IMAGE 2.1
     # Distilled from Qwen's own prompt-rewriting checkpoints
@@ -1268,7 +1280,8 @@ TEMPLATES = {
         "Scene & lighting: the environment, background, time of day, color palette and "
         "mood, using cinematic vocabulary.\n"
         "Write natural, descriptive English (a flowing description, not bare tags); be "
-        "specific about motion and camera. Return one cohesive prompt."
+        "specific about motion and camera. Return one cohesive prompt.\n"
+        + _NEGATIVE_LINE % "short comma-separated words"
     ),
     # --------------------------------------------------------- MINIMAX H3 (NORMAL)
     "MiniMax H3 - normal (T2VA, I2VA, FL2VA, L2VA)": (
@@ -1910,10 +1923,20 @@ LEGACY_NAMES = {
     "MiniMax H3 (timeline)": "MiniMax H3 - normal (T2VA, I2VA, FL2VA, L2VA)",
     "MiniMax H3 (no timeline)": "MiniMax H3 - normal (T2VA, I2VA, FL2VA, L2VA)",
     "MiniMax H3 / Hailuo 3 (video)": "MiniMax H3 - normal (T2VA, I2VA, FL2VA, L2VA)",
+    "MiniMax H3 / Hailuo 3 (video + audio)":
+        "MiniMax H3 - normal (T2VA, I2VA, FL2VA, L2VA)",
+    "MiniMax H3 / Hailuo 3 (timeline)":
+        "MiniMax H3 - normal (T2VA, I2VA, FL2VA, L2VA)",
+    "MiniMax H3 / Hailuo 3 (no timeline)":
+        "MiniMax H3 - normal (T2VA, I2VA, FL2VA, L2VA)",
 }
+
+
+def current_name(name):
+    """The name a card goes by today, for one saved under an older name."""
+    return LEGACY_NAMES.get(name, name)
 
 
 def get_template(name: str) -> str:
     """Return the template for a target model name, falling back to generic."""
-    name = LEGACY_NAMES.get(name, name)
-    return TEMPLATES.get(name, TEMPLATES["Custom (generic)"])
+    return TEMPLATES.get(current_name(name), TEMPLATES["Custom (generic)"])

@@ -4,227 +4,44 @@ LLM Prompt Studio - a ComfyUI node that talks to an OpenAI-compatible local
 server (LM Studio or vLLM) to turn your idea into an optimized image, video or
 music prompt.
 
-Features
---------
-- OpenAI-compatible /chat/completions (works with LM Studio and vLLM).
-- Two text boxes: a system prompt ("LLM card") and a chat/user message.
-- Target-model dropdown with editable, pre-filled English prompt templates
-  (Anima, Illustrious, SDXL, Qwen-Image 2.1 text-to-image and edit, FLUX.2
-  Klein, FLUX Krea, Ideogram, LTX, Wan, MiniMax H3, and style + lyrics cards
-  for ACE-Step 1.5 XL and YuE2...).
-- Sampling controls: temperature, top_p, top_k, repeat penalty, max tokens, seed.
-- Thinking control (auto / off / on, plus the low..xhigh reasoning-effort levels
-  Qwen3.8-Flash-Next added) tuned for Qwen3.x; Gemma-safe, with a real "no think"
-  for DeepSeek-style servers (non-thinking alias + explicit flags).
-- Custom "cut tag": everything up to AND including the tag is removed from the
-  output (great for stripping a model's </think> reasoning block).
-- Optional conversation memory (multi-turn) with a reset toggle.
-- As many image inputs as you connect: filling the last socket grows a fresh
-  empty one. They are announced to the LLM as <Picture 1>, <Picture 2>... in
-  input order - the reference labels MiniMax H3 itself uses, and what the
-  Qwen-Image 2.1 edit card rewrites into <image1>, <image2>...
-- A video input sampled into frames (1 out of N, capped, spread over the whole
-  clip) so the model describes a video it has actually seen, plus audio/video
-  role widgets declaring what each asset is FOR when it cannot be shown.
-- Optional load -> prompt -> unload cycle (unload_after): LM Studio is told to
-  drop the model from memory once the answer is in, so the image/video model
-  further down the graph gets the VRAM back.
+This file is the node itself: what it asks the LLM, and what it makes of the
+answer. The rest is next door:
+  prompt_templates.py  the prompt cards, one per image / video / music model
+  thinking.py          thinking on, off or how much, for each family of models
+  chat.py              the request, and what to change when a server refuses it
+  llm_server.py        HTTP, Cancel, model lists, LM Studio's load and unload
+  store.py             API keys, last prompts, sequence sheets, image metadata
+  tags.py              negative prompts and parentheses, for the tag models
+  ideogram4_json.py    the JSON captions of Ideogram 4
 """
 
 import base64
 import io
 import json
-import os
 import re
+import secrets
+import socket
 import sys
-import time
-import traceback
-import urllib.error
-import urllib.request
 
+from . import chat, store
+from .chat import LLMError, LLMOffline
 from .ideogram4_json import tidy_caption
-from .prompt_templates import IDEOGRAM4_JSON_CARDS, TEMPLATE_ORDER, get_template
-
-# Module-level chat history store: { node_unique_id: [ {role, content}, ... ] }
-# Only the text turns are kept (images are sent only for the current run).
-_HISTORY = {}
-
-# The first three entries keep their exact spelling: a saved workflow stores the
-# LABEL a combo shows, so renaming one would silently reset the widget. The
-# "on - ... effort" entries are thinking ON plus a level, the dial Qwen3.8-Flash-
-# Next put on top of the on/off switch.
-THINKING_MODES = [
-    "auto",
-    "off (no thinking)",
-    "on (force thinking)",
-    "on - low effort",
-    "on - medium effort",
-    "on - high effort",
-    "on - xhigh effort",
-]
-
-# label -> the level asked for, in the widget's own vocabulary. What actually
-# goes on the wire is decided per family below: the rungs are NOT the same
-# everywhere and a family does not politely ignore a rung it does not know -
-# Qwen3.8 answers HTTP 500 on reasoning_effort "high", because its ladder stops
-# at xhigh. So the level is translated, never forwarded blindly.
-_THINKING_EFFORT = {
-    "on - low effort": "low",
-    "on - medium effort": "medium",
-    "on - high effort": "high",
-    "on - xhigh effort": "xhigh",
-}
-
-# Qwen3.8 (Flash-Next, 27B, max...): low / medium / xhigh, xhigh being its own
-# default. "high" is not a rung there - it is the one that answers 500.
-_EFFORT_QWEN38 = {"low": "low", "medium": "medium",
-                  "high": "xhigh", "xhigh": "xhigh"}
-# The OpenAI schema, gpt-oss, Phi and DeepSeek: low / medium / high, DeepSeek
-# defaulting to high. Everything above the top rung folds back onto it.
-_EFFORT_OPENAI = {"low": "low", "medium": "medium",
-                  "high": "high", "xhigh": "high"}
-# Qwen3.x before 3.8 has no level dial at all: its depth is a token CAP on the
-# thinking block (thinking_budget), which the Qwen cloud API and the templates
-# that implement it read from chat_template_kwargs. A template that does not
-# know the name ignores it, and the level then only says "thinking on" - which
-# the log states rather than pretending the dial did something.
-_EFFORT_QWEN3_BUDGET = {"low": 1024, "medium": 4096,
-                        "high": 16384, "xhigh": 32768}
-
-# Families that read the OpenAI-style reasoning_effort without being Qwen or
-# DeepSeek. gpt-oss carries it into its harmony system prompt; Phi does the same.
-_OPENAI_EFFORT_FAMILIES = ("gpt-", "phi-", "phi3", "phi4", "grok", "o1-", "o3-", "o4-")
-
-
-def _thinking_family(model: str) -> str:
-    """Which thinking dialect ``model`` speaks: the name is the only clue."""
-    low = (model or "").lower().replace("_", "-")
-    # The dot matters: "qwen3.8-27b" is the new family, "qwen3-8b" is a Qwen3.
-    if "flash-next" in low or "qwen3.8" in low:
-        return "qwen3.8"
-    if "deepseek" in low:
-        return "deepseek"
-    if "qwen3" in low or "qwen-3" in low:
-        return "qwen3"
-    # An older Qwen (2.5, a VL), QwQ, GLM and MiniMax have no depth dial at all:
-    # thinking is on, off, or on by default and that is all. Naming them keeps a
-    # value their template could refuse out of the request.
-    if any(f in low for f in ("qwen", "qwq", "glm", "minimax")):
-        return "no dial"
-    if any(f in low for f in _OPENAI_EFFORT_FAMILIES):
-        return "openai"
-    return ""
-
-
-def _effort_fields(model: str, level: str):
-    """Translate a level into the fields ``model``'s family actually reads.
-
-    Returns (chat_template_kwargs additions, top-level payload additions). Both
-    places are used on purpose for the level-based families: the cloud APIs and
-    vLLM read the top-level field, while llama.cpp and LM Studio hand
-    chat_template_kwargs to the chat template, which is where the Qwen3.8 card
-    puts it. The two dials are never sent together - Qwen3.8-max answers with an
-    error when reasoning_effort and thinking_budget both arrive.
-    """
-    family = _thinking_family(model)
-    if family == "no dial":
-        print("[LLMPromptStudio] %s has no reasoning-depth dial; the level only "
-              "says thinking ON" % model)
-        return {}, {}
-    if family == "qwen3":
-        budget = _EFFORT_QWEN3_BUDGET[level]
-        print("[LLMPromptStudio] %s: Qwen3.x has no effort dial, sending "
-              "thinking_budget = %d tokens (a template that does not implement "
-              "it keeps thinking on, without a cap)" % (model, budget))
-        return {"thinking_budget": budget}, {}
-    if family == "qwen3.8":
-        effort = _EFFORT_QWEN38[level]
-    elif family in ("deepseek", "openai"):
-        effort = _EFFORT_OPENAI[level]
-    else:
-        # Unknown name (a renamed GGUF, "local-model"): the OpenAI ladder is the
-        # widest bet, and _post_chat's retry catches a backend that refuses it.
-        effort = _EFFORT_OPENAI[level]
-        family = "unknown family"
-    if effort != level:
-        print("[LLMPromptStudio] %s (%s) has no '%s' rung: reasoning_effort = %s"
-              % (model, family, level, effort))
-    else:
-        print("[LLMPromptStudio] %s (%s): reasoning_effort = %s"
-              % (model, family, effort))
-    return {"reasoning_effort": effort}, {"reasoning_effort": effort}
-
-# --- "no think" -------------------------------------------------------------
-# A request that says nothing about reasoning is NOT neutral: DeepSeek-style
-# servers read the absence of the field as "thinking ON". Turning it off has to
-# be stated, and each backend listens to a different lever, so "off" sends them
-# all at once:
-#   - the non-thinking model alias (deepseek-chat is the twin of the reasoner);
-#   - chat_template_kwargs, whose spelling differs per model family;
-#   - the Anthropic-style thinking block, for DeepSeek-compatible proxies.
-_DEEPSEEK_NO_THINK_ALIAS = "deepseek-chat"
-
-# chat template switches, sent together: a template only reads the name it knows
-# and ignores the other, so both families are covered by one request.
-_TEMPLATE_THINK_KWARGS = {
-    False: {"enable_thinking": False, "thinking": False},
-    True: {"enable_thinking": True, "thinking": True},
-}
-
-
-def _looks_deepseek(model: str) -> bool:
-    return "deepseek" in (model or "").lower()
-
-
-def _looks_flash_next(model: str) -> bool:
-    """Whether ``model`` belongs to the Flash-Next family (Qwen3.8 and quants)."""
-    return "flash-next" in (model or "").lower().replace("_", "-")
-
-
-# Families that DO read the soft switches, checked first: a Qwen3 quant whose
-# file name happens to carry "llama" somewhere is still a Qwen3.
-_THINK_TRIGGER_FAMILIES = ("qwen", "glm")
-
-# Families that do NOT read them, each one for its own reason: no thinking mode
-# at all (Gemma, Mistral, Llama, Granite, Command), a reasoning mode driven by
-# something else entirely (gpt-oss and Phi by reasoning_effort, Nemotron by a
-# system-prompt line), or thinking on by default with no switch to flip
-# (MiniMax M2/M3, interleaved thinking). Order matters only against the list
-# above, which wins.
-_NO_THINK_TRIGGER_FAMILIES = (
-    "gemma", "mistral", "ministral", "magistral", "devstral", "codestral",
-    "pixtral", "llama", "nemotron", "phi-", "phi3", "phi4", "gpt-", "granite",
-    "command-", "gemini", "claude", "minimax",
+from .llm_server import (
+    check_cancelled, load_model, reachable, remember_model, resolve_model,
+    unload_model,
+)
+from .prompt_templates import (
+    IDEOGRAM4_JSON_CARDS, TEMPLATE_ORDER, TEMPLATES, current_name, get_template,
+)
+from .tags import TAG_CARDS, escape_parentheses, split_negative
+from .thinking import (
+    THINKING_MODES, message_texts, never_finished_thinking, strip_before_tags,
+    system_content,
 )
 
-
-def _has_think_trigger(model: str) -> bool:
-    """Whether ``model`` reads the " /think" and " /no_think" soft switches.
-
-    They are a Qwen3.x chat-template rule, not a protocol: a template that does
-    not implement them leaves the word inside the idea, where the model reads it
-    as one more thing to write about. Flash-Next dropped them - thinking there is
-    chosen by enable_thinking and reasoning_effort - and the families listed
-    above never had them.
-
-    A name matching NOTHING keeps the trigger. That is the deliberate default:
-    an opaque or renamed GGUF ("local-model") is more often a Qwen3 than not,
-    and the trigger is the only lever left on a server that hands
-    chat_template_kwargs to nobody.
-    """
-    low = (model or "").lower().replace("_", "-")
-    if _looks_flash_next(low):
-        print("[LLMPromptStudio] %s has no /think trigger (Flash-Next); the "
-              "thinking switches carry the mode alone" % model)
-        return False
-    if any(f in low for f in _THINK_TRIGGER_FAMILIES):
-        return True
-    hit = next((f for f in _NO_THINK_TRIGGER_FAMILIES if f in low), "")
-    if hit:
-        print("[LLMPromptStudio] %s has no /think trigger ('%s' family); the "
-              "thinking switches carry the mode alone" % (model, hit.strip("-")))
-        return False
-    return True
+# Chat turns kept per node: { store.scope(...): [ {role, content}, ... ] }.
+# Only the text turns are kept (images are sent only for the current run).
+_HISTORY = {}
 
 
 # How many image sockets the node ADVERTISES. Each connected socket becomes one
@@ -396,450 +213,6 @@ _IMAGE_SIZE_PX = {"1024 px": 1024, "768 px": 768, "512 px": 512,
 VIDEO_FRAMES_ADVISED = 16
 
 
-def _endpoint(base_url: str, path: str) -> str:
-    return base_url.strip().rstrip("/") + path
-
-
-def _http_post_json(url: str, payload: dict, api_key: str, timeout: int):
-    data = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if api_key and api_key.strip():
-        headers["Authorization"] = "Bearer " + api_key.strip()
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-# Values that mean "no explicit model -> auto-detect".
-# Everything the front-end can leave in the `model` field that means "pick the
-# chat model loaded at the address yourself". The dropdown's own two non-model
-# entries are in here, so what it shows is exactly what it sends: no label to
-# translate back into a name on the way out, and nothing to get wrong when a
-# workflow saved by an older version arrives with one of the old placeholders.
-_AUTO_MODEL = {
-    "", "auto", "(auto)", "(loading...)", "(no models found)",
-    "(server unreachable)", "-- click 🔄 refresh models --",
-    "-- click 🔄 detect model --",
-    "(auto) use the loaded model", "✏️ type a name…",
-}
-# Substrings that mark a NON-chat model (text encoders, embeddings, etc.).
-_NON_CHAT_HINTS = (
-    "embed", "embedding", "bge", "gte", "e5-", "rerank", "clip",
-    "text-encoder", "text_encoder", "t5", "whisper", "tts", "vae",
-)
-
-
-def _list_models(base_url: str, api_key: str, timeout: int = 10):
-    """Return the model ids served at base_url (server order preserved)."""
-    req = urllib.request.Request(_endpoint(base_url, "/models"), method="GET")
-    if api_key and api_key.strip():
-        req.add_header("Authorization", "Bearer " + api_key.strip())
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    items = data.get("data", data) if isinstance(data, dict) else data
-    out = []
-    for it in items or []:
-        if isinstance(it, dict):
-            mid = it.get("id") or it.get("name")
-            if mid:
-                out.append(mid)
-        elif isinstance(it, str):
-            out.append(it)
-    return out
-
-
-def _looks_chat(model) -> bool:
-    """False for what a chat request can never use: encoders, embeddings, TTS."""
-    low = str(model).lower()
-    return not any(h in low for h in _NON_CHAT_HINTS)
-
-
-def _downloaded_models(base_url: str, api_key: str, timeout: int = 10):
-    """Every model the server holds on disk, in memory or not.
-
-    /v1/models is the OpenAI surface, and what it advertises is up to the
-    server: with just-in-time loading off, LM Studio lists there only what is
-    already in memory. A dropdown built from it therefore came up empty on a
-    machine full of models - you had to go and load one by hand before you
-    could even pick it. LM Studio's native /api/v1/models always answers the
-    whole catalogue, so that is what the list is built from. vLLM has no such
-    address and answers 404; the caller keeps the OpenAI list there.
-    """
-    root = _server_root(base_url)
-    req = urllib.request.Request(root + "/api/v1/models", method="GET")
-    if api_key and api_key.strip():
-        req.add_header("Authorization", "Bearer " + api_key.strip())
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    out = []
-    for m in (data.get("models") if isinstance(data, dict) else None) or []:
-        key = str(m.get("key") or "").strip()
-        if key:
-            out.append(key)
-    return out
-
-
-def _merge_models(served, catalogue):
-    """The served ones first - they cost no load time - then the rest on disk."""
-    out, seen = [], set()
-    for m in list(served or []) + list(catalogue or []):
-        low = str(m).strip().lower()
-        if low and low not in seen:
-            seen.add(low)
-            out.append(m)
-    return out
-
-
-def _pick_chat_model(models):
-    """Pick the first model that does not look like a text-encoder/embedding."""
-    if not models:
-        return None
-    for m in models:
-        if _looks_chat(m):
-            return m
-    return models[0]
-
-
-def _chat_models_first(models):
-    """Same list, chat models on top - for the front-end dropdown.
-
-    The hints are substrings, so a legitimate name could match one by accident
-    ('t5' inside a model's own name). Dropping the matches would hide it for
-    good; sorting them to the bottom keeps every model reachable and still puts
-    the useful ones under the cursor.
-    """
-    chat = [m for m in models if _looks_chat(m)]
-    rest = [m for m in models if not _looks_chat(m)]
-    return chat + rest
-
-
-def _resolve_model(base_url: str, api_key: str, model: str, timeout: int):
-    """Use the typed model, or auto-detect the chat model at the address."""
-    m = (model or "").strip()
-    if m and m.lower() not in _AUTO_MODEL:
-        return m
-    try:
-        picked = _pick_chat_model(_list_models(base_url, api_key, min(timeout, 15)))
-        if picked:
-            return picked
-    except Exception as e:
-        print("[coco] auto model detection failed:", e)
-    return m if m and m.lower() not in _AUTO_MODEL else "local-model"
-
-
-# { (base_url, model): (time, name to read the family from) }
-_FAMILY_NAMES = {}
-_FAMILY_NAME_TTL = 300
-
-
-def _family_name(base_url: str, api_key: str, model: str, timeout: int) -> str:
-    """The name to read ``model``'s thinking family from.
-
-    Usually the model name itself. But vLLM serves a model under whatever
-    --served-model-name says: a Qwen3.8 called "dgx-main" tells nothing, so it
-    was sent the OpenAI ladder, answered 400 on reasoning_effort "high", and the
-    retry then dropped every thinking field - the thinking widget did nothing at
-    all. The server does know what it loaded: /models gives the path as "root".
-    It is appended, never substituted, and only for a name that matches no
-    family; the model is still CALLED by its served name.
-    """
-    if _thinking_family(model):
-        return model
-    key = (base_url, model)
-    hit = _FAMILY_NAMES.get(key)
-    if hit and time.time() - hit[0] < _FAMILY_NAME_TTL:
-        return hit[1]
-    name = model
-    try:
-        req = urllib.request.Request(_endpoint(base_url, "/models"), method="GET")
-        if api_key and api_key.strip():
-            req.add_header("Authorization", "Bearer " + api_key.strip())
-        with urllib.request.urlopen(req, timeout=min(timeout, 15)) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        for it in (data.get("data") if isinstance(data, dict) else data) or []:
-            if isinstance(it, dict) and it.get("id") == model:
-                root = str(it.get("root") or "").strip()
-                if root and root != model:
-                    name = "%s (%s)" % (model, root.rstrip("/").rsplit("/", 1)[-1])
-                break
-    except Exception as e:
-        print("[LLMPromptStudio] could not read what '%s' really is: %s" % (model, e))
-        return model
-    _FAMILY_NAMES[key] = (time.time(), name)
-    return name
-
-
-def _no_think_model(base_url: str, api_key: str, model: str, override: str,
-                    timeout: int) -> str:
-    """Return the model to call when thinking is off.
-
-    ``override`` (the no_think_model widget) always wins. Otherwise a DeepSeek
-    model is switched to its non-thinking twin - but ONLY if the server really
-    serves that alias: a local GGUF loaded as "deepseek-v3.2" has no such name
-    and renaming it blindly would turn every run into a 404.
-    """
-    override = (override or "").strip()
-    if override:
-        return override
-    if not _looks_deepseek(model) or model.strip().lower() == _DEEPSEEK_NO_THINK_ALIAS:
-        return model
-    try:
-        served = {str(m).strip().lower()
-                  for m in _list_models(base_url, api_key, min(timeout, 15))}
-    except Exception as e:
-        print("[LLMPromptStudio] no-think alias lookup failed:", e)
-        return model
-    if _DEEPSEEK_NO_THINK_ALIAS in served:
-        print("[LLMPromptStudio] no think: %s -> %s" % (model, _DEEPSEEK_NO_THINK_ALIAS))
-        return _DEEPSEEK_NO_THINK_ALIAS
-    print("[LLMPromptStudio] no think: %s has no '%s' alias, using flags only"
-          % (base_url, _DEEPSEEK_NO_THINK_ALIAS))
-    return model
-
-
-# LM Studio serves two APIs side by side: /v1 is the OpenAI-compatible surface
-# this node talks to, /api/v1 its own one - and only the native one can free the
-# memory. Both hang off the same root, so the unload address is the base_url
-# with its API suffix cut off. Longest suffix first: "/openai/v1" also ends
-# with "/v1" and cutting the short one would leave a dead ".../openai" root.
-_API_SUFFIXES = ("/openai/v1", "/api/v1", "/api/v0", "/v1")
-
-
-def _server_root(base_url: str) -> str:
-    root = (base_url or "").strip().rstrip("/")
-    low = root.lower()
-    for suffix in _API_SUFFIXES:
-        if low.endswith(suffix):
-            return root[: -len(suffix)]
-    return root
-
-
-def _loaded_instances(root: str, api_key: str, model: str, timeout: int):
-    """(instance id, config) pairs LM Studio currently holds for ``model``.
-
-    An instance id is usually the model key itself, but the same model loaded
-    twice gets one entry per copy - and unloading takes ids, not names, so the
-    list is what has to be walked to really empty the VRAM. The config comes
-    along because a copy already in memory was loaded with a context size that
-    may not be the one asked for, and only a reload can change it.
-    """
-    req = urllib.request.Request(root + "/api/v1/models", method="GET")
-    if api_key and api_key.strip():
-        req.add_header("Authorization", "Bearer " + api_key.strip())
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    wanted = (model or "").strip().lower()
-    found = []
-    for m in (data.get("models") if isinstance(data, dict) else None) or []:
-        key = str(m.get("key") or "").strip().lower()
-        for inst in m.get("loaded_instances") or []:
-            if isinstance(inst, dict):
-                iid, cfg = inst.get("id"), inst.get("config") or {}
-            else:
-                iid, cfg = inst, {}
-            if not iid:
-                continue
-            if key == wanted or str(iid).strip().lower() == wanted:
-                found.append((iid, cfg))
-    return found
-
-
-def _wrong_size(cfg: dict, context_length: int, parallel: int) -> str:
-    """Why a copy already in memory does not match the asked-for size, if so.
-
-    LM Studio reserves ``context_length`` tokens PER slot, so what a model
-    really books is context_length x parallel - 60416 x 4 = 241664 tokens next
-    to a 17 GB model is what makes a 24 GB card run out mid-prompt. Neither can
-    be changed on a live instance, so a mismatch has to be reported here for
-    the caller to reload.
-    """
-    if context_length > 0 and int(cfg.get("context_length") or 0) != context_length:
-        return "context_length %s -> %d" % (cfg.get("context_length"), context_length)
-    if parallel > 0 and int(cfg.get("parallel") or 0) != parallel:
-        return "parallel %s -> %d" % (cfg.get("parallel"), parallel)
-    return ""
-
-
-def _load_model(base_url: str, api_key: str, model: str, timeout: int = 300,
-                context_length: int = 0, parallel: int = 0):
-    """Put ``model`` in memory before the request, at the asked-for size.
-
-    LM Studio loads a model on its own when a request names one (JIT), so this
-    is only the explicit half of the load -> prompt -> unload cycle: it makes
-    the run work with JIT turned off, and it gives the loading time its own line
-    in the log instead of hiding it inside the chat timeout. Asking twice is NOT
-    free - a second load builds a SECOND instance ('model:2') and costs the VRAM
-    twice - hence the lookup first. A copy already there but loaded at another
-    size is dropped and loaded again, because that size is fixed at load time
-    and is the whole point of asking. Failure is never fatal: the chat request
-    that follows falls back to whatever the server does by itself.
-    """
-    root = _server_root(base_url)
-    try:
-        live = _loaded_instances(root, api_key, model, min(timeout, 15))
-    except Exception as e:
-        print("[LLMPromptStudio] load: could not list the loaded models (%s)" % e)
-        return
-    if live:
-        mismatch = _wrong_size(live[0][1], context_length, parallel)
-        if not mismatch:
-            return
-        print("[LLMPromptStudio] '%s' is loaded with %s; reloading it"
-              % (live[0][0], mismatch))
-        _unload_model(base_url, api_key, model, min(timeout, 60))
-    body = {"model": model}
-    if context_length > 0:
-        body["context_length"] = context_length
-    if parallel > 0:
-        body["parallel"] = parallel
-    try:
-        res = _http_post_json(root + "/api/v1/models/load", body, api_key, timeout)
-        print("[LLMPromptStudio] loaded '%s' in %ss%s"
-              % (res.get("instance_id", model), res.get("load_time_seconds", "?"),
-                 (" (context %d x %d slot(s))" % (context_length, parallel or 1))
-                 if context_length > 0 else ""))
-    except urllib.error.HTTPError as e:
-        try:
-            err_body = e.read().decode("utf-8")
-        except Exception:
-            err_body = ""
-        print("[LLMPromptStudio] load failed (HTTP %s); leaving it to the server\n%s"
-              % (e.code, err_body))
-    except Exception as e:
-        print("[LLMPromptStudio] load failed (%s); leaving it to the server" % e)
-
-
-def _unload_model(base_url: str, api_key: str, model: str, timeout: int = 60):
-    """Ask LM Studio to drop ``model`` from memory once the answer is in.
-
-    This is a side effect, never a result: whatever happens here the prompt is
-    already written, so a server that cannot unload only prints a line. Older
-    LM Studio builds have no /api/v1 at all and answer 404 on the address - the
-    message says so instead of pretending the memory was freed.
-    """
-    root = _server_root(base_url)
-    url = root + "/api/v1/models/unload"
-    try:
-        targets = _loaded_instances(root, api_key, model, min(timeout, 15))
-    except Exception as e:
-        # No listing (old build, another backend): name the model directly and
-        # let the server be the judge of whether it is loaded.
-        print("[LLMPromptStudio] unload: could not list the loaded models (%s)" % e)
-        targets = []
-    targets = [iid for iid, _cfg in targets] or [model]
-    for iid in targets:
-        try:
-            _http_post_json(url, {"instance_id": iid}, api_key, timeout)
-            print("[LLMPromptStudio] unloaded '%s' from %s" % (iid, root))
-        except urllib.error.HTTPError as e:
-            try:
-                body = e.read().decode("utf-8")
-            except Exception:
-                body = ""
-            if "model_not_found" in body:
-                print("[LLMPromptStudio] unload: '%s' was not loaded any more" % iid)
-            elif e.code == 404:
-                print("[LLMPromptStudio] unload: %s has no %s endpoint (LM Studio "
-                      "0.3.30+ only); model left in memory" % (root, "/api/v1/models/unload"))
-            else:
-                print("[LLMPromptStudio] unload failed (HTTP %s) on %s\n%s"
-                      % (e.code, url, body))
-        except Exception as e:
-            print("[LLMPromptStudio] unload failed on %s: %s" % (url, e))
-
-
-# Everything here is an extension to the OpenAI chat schema. Backends that
-# validate their request body reject the first one they do not know.
-_EXTENSION_FIELDS = ("top_k", "min_p", "repetition_penalty", "repeat_penalty",
-                     "chat_template_kwargs", "thinking", "reasoning_effort")
-
-
-def _carried_error(result) -> str:
-    """The error text a 200 response carries instead of a completion, if any."""
-    if not isinstance(result, dict) or "choices" in result:
-        return ""
-    err = result.get("error")
-    if not err:
-        return ""
-    if isinstance(err, dict):
-        err = err.get("message") or json.dumps(err)
-    return str(err)
-
-
-# What a server says when the model exists but is not in memory. LM Studio
-# answers 404 with this wording; the phrases are matched rather than the code
-# alone so a 404 from a wrong base_url is not mistaken for a model to load.
-_UNLOADED_HINTS = ("model_not_found", "no models loaded", "is not loaded",
-                   "not loaded", "model not found", "no model loaded")
-
-
-def _looks_unloaded(err: str) -> bool:
-    low = (err or "").lower()
-    return "404" in low and any(h in low for h in _UNLOADED_HINTS)
-
-
-def _post_chat(url: str, payload: dict, api_key: str, timeout: int):
-    """POST the request, retrying once without the extension fields.
-
-    A strict backend answers 400/422 on an unknown field and generates nothing
-    at all, which reads from ComfyUI as the request being simply cancelled. The
-    retry turns that dead end into an answer and names what it had to drop -
-    including the thinking switches, whose reasoning block the cut tag still
-    removes from the output. Returns (result, error_text); one of the two is
-    always None.
-    """
-    def _body(e):
-        try:
-            return e.read().decode("utf-8")
-        except Exception:
-            return ""
-
-    try:
-        res = _http_post_json(url, payload, api_key, timeout)
-        carried = _carried_error(res)
-        if carried:
-            return None, ("[LLM ERROR] %s answered 200 with an error instead of a "
-                          "completion:\n%s\n\nA server that does not serve that "
-                          "address answers exactly this - check base_url: LM "
-                          "Studio's OpenAI API is http://localhost:1234/v1, and "
-                          "/api/v1 is its own API, which has no /chat/completions."
-                          % (url, carried))
-        return res, None
-    except urllib.error.HTTPError as e:
-        first = "[LLM HTTP ERROR %s] %s\n%s" % (e.code, url, _body(e))
-        stripped = {k: v for k, v in payload.items() if k not in _EXTENSION_FIELDS}
-        # 500 belongs here too: a chat template that refuses one of these values
-        # raises inside the server, which reports it as an internal error rather
-        # than as a bad request - vLLM answers exactly that to a Qwen3.8 asked
-        # for reasoning_effort "high". Nothing is retried when there is no
-        # extension to drop, so a real server failure still costs one request.
-        if e.code not in (400, 422, 500) or len(stripped) == len(payload):
-            return None, first
-        dropped = ", ".join(k for k in payload if k not in stripped)
-        print("[LLMPromptStudio] %s refused the request (HTTP %s); retrying "
-              "without %s" % (url, e.code, dropped))
-        try:
-            return _http_post_json(url, stripped, api_key, timeout), None
-        except urllib.error.HTTPError as e2:
-            return None, ("%s\n[retry without %s] HTTP %s\n%s"
-                          % (first, dropped, e2.code, _body(e2)))
-
-
-def _ui_result(prompt_text: str, raw_text: str, sheet: str = "", error=False):
-    """Return both the on-node text preview and the STRING outputs.
-
-    ``sheet`` is the story sheet as it stands - the one that came in, on every
-    path that did not write a new one, so the third output never goes blank on
-    an error. ``error`` marks an error text standing in for the prompt, which
-    is how sequence mode tells the two apart.
-    """
-    out = {"ui": {"text": [prompt_text]},
-           "result": (prompt_text, raw_text, sheet)}
-    if error:
-        out["ui"]["llm_error"] = [True]
-    return out
-
-
 # ------------------------------------------------------------------ story mode
 # A series of images telling one story needs the character to keep her clothes
 # from scene to scene without the user repeating them. Chat history does not do
@@ -969,84 +342,31 @@ _STORY_MEMO = {}
 OFFLINE_MODES = ["reuse last prompt", "pass user_prompt through",
                  "stop with an error"]
 
-# Kept on disk: the LLM being off is exactly what a ComfyUI restart looks like,
-# and a memory that dies with the process would be empty right when it is needed.
-_LAST_PROMPTS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                  "last_prompts.json")
-_LAST_PROMPTS = None
 # Nodes whose last output was a stand-in. IS_CHANGED re-runs them whatever the
 # seed, so a fixed seed does not keep serving the stand-in once the LLM is back.
 _DEGRADED = set()
 
 
-def _last_prompts() -> dict:
-    global _LAST_PROMPTS
-    if _LAST_PROMPTS is None:
-        try:
-            with open(_LAST_PROMPTS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            _LAST_PROMPTS = data if isinstance(data, dict) else {}
-        except Exception:
-            _LAST_PROMPTS = {}
-    return _LAST_PROMPTS
-
-
-def _prompt_key(unique_id, target_model) -> str:
-    """Per node AND per card: a music card's lyrics must never stand in for an
-    image prompt when the same node is switched from one to the other."""
-    return "%s|%s" % (unique_id if unique_id is not None else "_default", target_model)
-
-
-def _remember_prompt(key: str, prompt: str):
-    store = _last_prompts()
-    store[key] = {"prompt": prompt, "time": time.strftime("%Y-%m-%d %H:%M")}
-    tmp = _LAST_PROMPTS_FILE + ".tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(store, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, _LAST_PROMPTS_FILE)
-    except Exception as e:
-        print("[LLMPromptStudio] could not save the last prompt:", e)
-
-
-def _server_reachable(base_url: str, api_key: str, timeout: float = 5):
-    """(True, "") when something answers at base_url, else (False, why).
-
-    Any HTTP answer counts, a 401 or a 404 included: the server is there, and
-    what is wrong with the request is for the normal error path to report.
-    Only a connection that cannot be made - refused, no route, timed out - is
-    the server being off.
-    """
-    req = urllib.request.Request(_endpoint(base_url, "/models"), method="GET")
-    if api_key and api_key.strip():
-        req.add_header("Authorization", "Bearer " + api_key.strip())
-    try:
-        with urllib.request.urlopen(req, timeout=timeout):
-            return True, ""
-    except urllib.error.HTTPError:
-        return True, ""
-    except Exception as e:
-        return False, str(getattr(e, "reason", e) or e)
-
-
-def _offline_result(mode: str, key: str, unique_id, user_prompt: str,
+def _offline_result(mode: str, scope: str, target_model: str, user_prompt: str,
                     base_url: str, why: str, sheet: str = ""):
     """What the node returns when the LLM cannot be reached (see OFFLINE_MODES)."""
-    _DEGRADED.add(str(unique_id))
     head = "[LLM OFFLINE] %s is unreachable (%s)" % (base_url, why)
     if mode.startswith("stop"):
-        raise RuntimeError(head)
+        raise LLMOffline(head)
     if mode.startswith("pass"):
         prompt, note = user_prompt, "user_prompt passed through unchanged"
     else:
-        saved = _last_prompts().get(key)
+        # Filed per node AND per card: a music card's lyrics must never stand in
+        # for an image prompt when the same node is switched from one to the other.
+        saved = store.LAST_PROMPTS.get("%s|%s" % (scope, target_model))
         if not saved or not saved.get("prompt"):
-            raise RuntimeError(head + "\nThis node has no earlier prompt for this "
-                               "target model to reuse yet: run it once with the "
-                               "LLM up, or set on_llm_offline to pass the "
-                               "user_prompt through.")
+            raise LLMOffline(head + "\nThis node has no earlier prompt for this "
+                             "target model to reuse yet: run it once with the "
+                             "LLM up, or set on_llm_offline to pass the "
+                             "user_prompt through.")
         prompt = saved["prompt"]
         note = "reused the last prompt (%s)" % saved.get("time", "?")
+    _DEGRADED.add(scope)
     msg = "%s - %s" % (head, note)
     print(msg)
     # The preview carries the warning; the prompt output stays clean.
@@ -1071,7 +391,8 @@ def _offline_result(mode: str, key: str, unique_id, user_prompt: str,
 #
 # Everything is kept in the SEQUENCE SHEET: bible, plan and every prompt. It is
 # saved in the workflow (node.properties, written by the front-end) and read
-# back from the workflow ComfyUI hands the node (EXTRA_PNGINFO). It is NOT a
+# back from the workflow ComfyUI hands the node (EXTRA_PNGINFO), with a copy on
+# disk (store.SEQUENCES) for a workflow that never got it back. It is NOT a
 # widget on purpose: a widget is an input, and an input that changes after
 # every run would make ComfyUI render every video again on the next queue.
 MAX_VIDEOS = 16
@@ -1363,62 +684,91 @@ def _write_block(k, n, bible, plan, prev, nxt, request) -> str:
                  REQUEST=(request or "").strip())
 
 
-# The sheet as the server last wrote it, per node: what an API prompt (no
-# workflow attached) reads, kept on disk for a restart.
-_SEQ_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "sequences.json")
-_SEQ_SHEETS = None
-# { node id: signature of the request the current plan was made from }
-_SEQ_PLANNED = {}
+# ------------------------------------------------- this node, in the workflow
+def _workflow_node(png, unique_id):
+    """This node as the workflow holds it, or None (a prompt sent by a script).
 
-
-def _seq_sheets() -> dict:
-    global _SEQ_SHEETS
-    if _SEQ_SHEETS is None:
-        try:
-            with open(_SEQ_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            _SEQ_SHEETS = data if isinstance(data, dict) else {}
-        except Exception:
-            _SEQ_SHEETS = {}
-    return _SEQ_SHEETS
-
-
-def _remember_sheet(unique_id, sheet: str):
-    store = _seq_sheets()
-    store[str(unique_id)] = sheet
-    tmp = _SEQ_FILE + ".tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(store, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, _SEQ_FILE)
-    except Exception as e:
-        print("[LLMPromptStudio] could not save the sequence sheet:", e)
-
-
-def _workflow_sheet(extra_pnginfo, unique_id):
-    """The sheet saved on this node in the workflow, or None when there is no
-    workflow (API prompt) or the node never received one."""
-    try:
-        wf = (extra_pnginfo or {}).get("workflow")
-        if not isinstance(wf, dict):
+    Inside a subgraph the id is a path, "12:5": node 5 of the subgraph that node
+    12 stands for.
+    """
+    wf = png.get("workflow") if isinstance(png, dict) else None
+    if not isinstance(wf, dict) or unique_id is None:
+        return None
+    subgraphs = {sg.get("id"): sg for sg in
+                 (wf.get("definitions") or {}).get("subgraphs") or []
+                 if isinstance(sg, dict)}
+    level, node = wf, None
+    for part in str(unique_id).split(":"):
+        if node is not None:
+            level = subgraphs.get(node.get("type"))
+        node = next((n for n in (level or {}).get("nodes") or []
+                     if isinstance(n, dict) and str(n.get("id")) == part), None)
+        if node is None:
             return None
-        uid = str(unique_id)
-        last = uid.split(":")[-1]
-        if ":" in uid:
-            pools = [sg.get("nodes") or [] for sg in
-                     ((wf.get("definitions") or {}).get("subgraphs") or [])]
-        else:
-            pools = [wf.get("nodes") or []]
-        for pool in pools:
-            for n in pool:
-                if str(n.get("id")) == last and n.get("type") == "LLMPromptStudio":
-                    props = n.get("properties") or {}
-                    if "cocoSequence" in props:
-                        return str(props.get("cocoSequence") or "")
+    return node if node.get("type") == store.NODE_CLASS else None
+
+
+def _wired_videos(png, unique_id):
+    """The videos whose prompt output has a wire, switched off or not. None when
+    there is no workflow to tell."""
+    node = _workflow_node(png, unique_id)
+    if node is None:
         return None
-    except Exception:
-        return None
+    wired = set()
+    for out in node.get("outputs") or []:
+        name = str(out.get("name") or "") if isinstance(out, dict) else ""
+        m = re.match(r"^prompt(?:_(\d+))?$", name)
+        if m and out.get("links"):
+            wired.add(int(m.group(1) or 1))
+    return wired
+
+
+def _load_sheet(png, unique_id, scope: str, asked: str):
+    """(sequence sheet, signature of the request its plan was made from).
+
+    The workflow has the last word: the front-end keeps the sheet there, where
+    the user can edit it. The copy on disk serves a workflow that never got it
+    back (the page was closed during the run) and the prompts sent by a script -
+    those carry no workflow id, so they only find it for the very same request:
+    another story sent to the same node must not inherit this one.
+    """
+    node = _workflow_node(png, unique_id)
+    props = (node or {}).get("properties") or {}
+    if "cocoSequence" in props:
+        return (str(props.get("cocoSequence") or ""),
+                str(props.get("cocoSequencePlan") or ""))
+    saved = store.SEQUENCES.get(_sheet_key(png, unique_id, scope)) or {}
+    if store.workflow_id(png) or saved.get("asked") == asked:
+        return str(saved.get("sheet") or ""), str(saved.get("plan") or "")
+    return "", ""
+
+
+def _sheet_key(png, unique_id, scope: str) -> str:
+    # A script that only sends the branch of one video sends another graph, so
+    # its scope would change: the request tells the stories apart instead.
+    return scope if store.workflow_id(png) else "api|%s" % unique_id
+
+
+def _sequence_videos(graph, unique_id, png) -> set:
+    """The videos to write when the node is in sequence mode, else nothing.
+
+    A prompt_N (N >= 2) feeding a node that runs turns it on. So does video 1
+    alone when the others are only switched off: that is how video 1 is redone,
+    and without this it came back as one prompt for the whole story.
+    """
+    active = _active_videos(graph, unique_id)
+    if any(k >= 2 for k in active):
+        return active
+    if active and any(k >= 2 for k in _wired_videos(png, unique_id) or ()):
+        props = (_workflow_node(png, unique_id) or {}).get("properties") or {}
+        _bible, _plan, prompts = _parse_sequence(str(props.get("cocoSequence") or ""))
+        if any(k >= 2 for k in prompts):
+            return active
+    return set()
+
+
+# { scope: the videos the last result of this node has a prompt for }
+_COVERED = {}
 
 
 def _sequence_preview(head: str, total: int, prompts: dict, active) -> str:
@@ -1470,7 +820,7 @@ def _image_to_data_url(image_tensor, size_mode: str = "original") -> str:
 
     new_size = _target_size(pil.width, pil.height, size_mode)
     if new_size is not None:
-        print("[LLMPromptStudio] image %dx%d -> %dx%d (%s)"
+        print("[coco] image %dx%d -> %dx%d (%s)"
               % (pil.width, pil.height, new_size[0], new_size[1], size_mode))
         pil = pil.resize(new_size, Image.LANCZOS)
 
@@ -1494,11 +844,11 @@ def _collect_pictures(images, size_mode: str):
             continue
         try:
             if len(tensor) > 1:
-                print("[LLMPromptStudio] image slot %d carries a batch of %d, "
+                print("[coco] image slot %d carries a batch of %d, "
                       "sending its first image" % (slot, len(tensor)))
             urls.append(_image_to_data_url(tensor, size_mode))
         except Exception as e:
-            print("[LLMPromptStudio] image slot %d could not be encoded: %s" % (slot, e))
+            print("[coco] image slot %d could not be encoded: %s" % (slot, e))
     return urls
 
 
@@ -1530,41 +880,68 @@ def _timestamp(frame_index: int, fps: float) -> str:
     return "%02d:%06.3f" % (int(t // 60), t % 60)
 
 
+def _video_frames(video, stride: int, max_frames: int):
+    """([(frame number, IMAGE of one frame)], total, fps or 0) of a video input.
+
+    An IMAGE batch holds every frame already. A VIDEO (ComfyUI's own Load Video)
+    is still a file: only the sampled frames are decoded, each through a short
+    cut of the clip, so a long video neither fills the memory nor takes minutes.
+    """
+    if not hasattr(video, "get_components"):
+        total = len(video)
+        return ([(i, video[i:i + 1])
+                 for i in _pick_frame_indices(total, stride, max_frames)], total, 0.0)
+    fps = float(video.get_frame_rate() or 0)
+    total = int(video.get_frame_count())
+    wanted = _pick_frame_indices(total, stride, max_frames)
+    out = []
+    for i in wanted if fps > 0 and hasattr(video, "as_trimmed") else []:
+        check_cancelled()
+        clip = video.as_trimmed(i / fps, 1.5 / fps, False)
+        images = clip.get_components().images if clip is not None else []
+        if len(images):
+            out.append((i, images[:1]))
+    if wanted and not out:
+        images = video.get_components().images
+        total = len(images)
+        out = [(i, images[i:i + 1])
+               for i in _pick_frame_indices(total, stride, max_frames)]
+    return out, total, fps
+
+
 def _collect_video_frames(video, stride: int, max_frames: int, size_mode: str,
                           fps: float):
     """Sample the connected video into (label, data URL) pairs.
 
-    A video arrives as a batch of frames, so sampling is all the node has to do
-    to let a vision model actually LOOK at it instead of guessing its content.
-    Returns the pairs plus the batch length, which the manifest needs to say how
-    much of the clip was left out.
+    Lets a vision model actually LOOK at the video instead of guessing its
+    content. Returns the pairs, the number of frames of the clip - the manifest
+    needs it to say how much was left out - and its frame rate: the one typed on
+    the node, or the file's own.
     """
     if video is None:
-        return [], 0
+        return [], 0, fps
     try:
-        total = len(video)
+        frames, total, own_fps = _video_frames(video, stride, max_frames)
     except Exception as e:
-        print("[LLMPromptStudio] video input has no frames: %s" % e)
-        return [], 0
-    idx = _pick_frame_indices(total, stride, max_frames)
+        print("[coco] the video could not be read: %s" % e)
+        return [], 0, fps
+    fps = fps if fps and fps > 0 else own_fps
     items = []
-    for n, i in enumerate(idx, 1):
+    for n, (i, image) in enumerate(frames, 1):
         try:
-            url = _image_to_data_url(video[i:i + 1], size_mode)
+            url = _image_to_data_url(image, size_mode)
         except Exception as e:
-            print("[LLMPromptStudio] video frame %d could not be encoded: %s" % (i, e))
+            print("[coco] video frame %d could not be encoded: %s" % (i, e))
             continue
         stamp = " at %s" % _timestamp(i, fps) if fps and fps > 0 else ""
-        items.append(("<Video 1> frame %d of %d%s:" % (n, len(idx), stamp), url))
+        items.append(("<Video 1> frame %d of %d%s:" % (n, len(frames), stamp), url))
     if items:
-        print("[LLMPromptStudio] video: %d frames in the batch, sending %d (1 out "
-              "of %d, capped at %d, %s)"
+        print("[coco] video: %d frames, sending %d (1 out of %d, capped at %d, %s)"
               % (total, len(items), max(1, int(stride)), max_frames, size_mode))
     if len(items) > VIDEO_FRAMES_ADVISED:
-        print("[LLMPromptStudio] %d frames is above the advised %d: expect a large "
-              "request and a big vision-token bill."
-              % (len(items), VIDEO_FRAMES_ADVISED))
-    return items, total
+        print("[coco] %d frames is above the advised %d: expect a large request "
+              "and a big vision-token bill." % (len(items), VIDEO_FRAMES_ADVISED))
+    return items, total, fps
 
 
 def _video_manifest(connected: bool, role: str, sent: int, total: int,
@@ -1719,27 +1096,6 @@ def _audio_manifest(connected: bool, role: str) -> str:
             "instead of using <Audio 1>." % (where, what))
 
 
-def _strip_before_tags(text: str, tags_csv: str) -> str:
-    """Remove everything up to AND including the LATEST-occurring of the tags.
-
-    Multiple tags may be given comma-separated; the comma is only a separator
-    (it never counts as part of a tag). Whichever tag ends furthest into the
-    text defines the cut point, so any reasoning block is removed regardless of
-    which closing tag the model used.
-    """
-    tags = [t.strip() for t in (tags_csv or "").split(",") if t.strip()]
-    if not tags:
-        return text
-    cut = -1
-    for tag in tags:
-        idx = text.rfind(tag)
-        if idx != -1:
-            cut = max(cut, idx + len(tag))
-    if cut == -1:
-        return text
-    return text[cut:].lstrip("\n ").lstrip()
-
-
 class LLMPromptStudio:
     """Generate image/video prompts with a local OpenAI-compatible LLM."""
 
@@ -1753,7 +1109,8 @@ class LLMPromptStudio:
         "prompt_%d" % k for k in range(2, MAX_VIDEOS + 1))
     OUTPUT_TOOLTIPS = (
         "The prompt. In a sequence, the prompt of video 1.",
-        "The full answer of the LLM, thinking included (for debugging).",
+        "The full answer of the LLM, thinking included. For debugging, and for the "
+        "Negative prompt node.",
         "The story sheet after the run (story mode).") + tuple(
         "Sequence: the prompt of video %d. Wiring prompt_2 or above to a node "
         "that runs turns sequence mode on: one prompt per wired video, all "
@@ -1775,10 +1132,11 @@ class LLMPromptStudio:
                     "default": "",
                     "tooltip": "Every model on the server, loaded or not, chat "
                                "ones on top: pick another and it is loaded on the "
-                               "next run. '(auto)' uses whichever chat model is "
-                               "already loaded there - the setting to leave alone. "
-                               "'type a name' takes anything the list does not "
-                               "have. 🔄 re-reads the list.",
+                               "next run. '(auto)' uses the model loaded there; if "
+                               "LM Studio has none loaded, the last one that "
+                               "answered at this address. 'type a name' takes "
+                               "anything the list does not have. 🔄 re-reads the "
+                               "list.",
                 }),
                 # --- target model preset ---
                 "target_model": (TEMPLATE_ORDER, {
@@ -1799,8 +1157,8 @@ class LLMPromptStudio:
                 "system_prompt": ("STRING", {
                     "multiline": True,
                     "default": "",
-                    "tooltip": "The LLM 'card'. Leave empty to use the preset of the "
-                               "selected target model.",
+                    "tooltip": "The LLM 'card'. Leave empty to always use the preset "
+                               "of the selected target model.",
                 }),
                 "user_prompt": ("STRING", {
                     "multiline": True,
@@ -1843,33 +1201,27 @@ class LLMPromptStudio:
                 # --- thinking / reasoning ---
                 "thinking": (THINKING_MODES, {
                     "default": "off (no thinking)",
-                    "tooltip": "Reasoning control. 'off' sends every dialect at "
-                               "once: /no_think (Qwen3.x), enable_thinking/thinking "
-                               "= false, and the non-thinking model alias for "
-                               "DeepSeek. The 'on - ... effort' entries are "
-                               "thinking ON plus a level, translated to what the "
-                               "model's own family reads: Qwen3.8 (Flash-Next, "
-                               "27B, max) takes low, medium and xhigh - it "
-                               "answers 500 on 'high', so high is folded onto "
-                               "xhigh; DeepSeek, gpt-oss and the OpenAI schema "
-                               "take low, medium and high, so xhigh folds onto "
-                               "high; Qwen3.x before 3.8 has no dial and gets a "
-                               "thinking_budget token cap instead. The console "
-                               "prints what was sent. A level costs output "
-                               "tokens taken from max_tokens. The /think trigger "
-                               "is a Qwen3.x template rule, so it is kept out of "
-                               "the families that do not implement it (Gemma, "
-                               "Mistral, Llama, gpt-oss, MiniMax, Flash-Next...), "
-                               "where it would only stay inside your idea; the "
-                               "switches carry the mode there.",
+                    "tooltip": "Reasoning control, translated to what the model "
+                               "itself understands. off: no thinking - or its "
+                               "lowest level, on the models that cannot stop "
+                               "(gpt-oss, Mistral Large 4, NemoChonk). on: "
+                               "thinking at the model's usual level. The effort "
+                               "levels go to the nearest one the model has: "
+                               "Mistral Small 4 and Medium 3.5 only know none and "
+                               "high, NemoChonk low, high and max, Qwen4 low, high "
+                               "and xhigh, Qwen3.8 low, medium and xhigh. auto: "
+                               "nothing is sent, the server decides. The console "
+                               "shows what was sent, and a level costs output "
+                               "tokens taken from max_tokens.",
                 }),
                 # --- output cleanup ---
                 "strip_before_tag": ("STRING", {
-                    "default": "</think>,</mm:think>",
+                    "default": "</think>,</mm:think>,[/THINK]",
                     "tooltip": "Everything up to AND including the tag is removed from "
                                "the output. Put SEVERAL tags separated by commas "
                                "(e.g. </think>,</thinking>,</reasoning>); the comma is "
-                               "only a separator. Empty = keep everything.",
+                               "only a separator. Mistral's [/THINK] is always "
+                               "included. Empty = keep everything.",
                 }),
                 # --- conversation memory ---
                 "keep_history": ("BOOLEAN", {"default": False,
@@ -1893,7 +1245,10 @@ class LLMPromptStudio:
             "optional": {
                 "api_key": ("STRING", {"default": "lm-studio",
                     "tooltip": "API key if required (LM Studio: any value; vLLM: your "
-                               "--api-key). Leave default if none."}),
+                               "--api-key). Leave default if none. A key typed "
+                               "here is kept on this computer, for this base_url "
+                               "only: the workflow and the images just get "
+                               "'(saved key #...)'."}),
                 "image": ("IMAGE", {"tooltip": "Optional image for vision models. The "
                                                "LLM is told this one is <Picture 1>. "
                                                "Filling it grows a second socket, and "
@@ -1927,12 +1282,13 @@ class LLMPromptStudio:
                        "characters, never renumbering them. Left unconnected, "
                        "nothing changes. Meant for the MiniMax H3 ref and edit "
                        "cards, whose format cites references."})
-        optional["video"] = ("IMAGE", {
-            "tooltip": "Optional source video, as the IMAGE batch a video loader "
-                       "outputs. Frames are sampled from it and shown to the vision "
-                       "model, so the prompt can talk about a video it has really "
-                       "seen. Labelled <Video 1>; how many frames and what for is "
-                       "set by the video_* widgets below."})
+        optional["video"] = ("IMAGE,VIDEO", {
+            "tooltip": "Optional source video: the VIDEO of ComfyUI's own Load "
+                       "Video, or the IMAGE batch another loader outputs. Frames "
+                       "are sampled from it and shown to the vision model, so the "
+                       "prompt can talk about a video it has really seen. Labelled "
+                       "<Video 1>; how many frames and what for is set by the "
+                       "video_* widgets below."})
         # Kept LAST: widget values are serialized positionally, so a new widget
         # anywhere else would shift saved workflows by one slot. audio_role is
         # appended AFTER no_think_model for the same reason, and the video widgets
@@ -1971,10 +1327,11 @@ class LLMPromptStudio:
                        "counting shots."})
         optional["video_fps"] = ("FLOAT", {"default": 0.0, "min": 0.0, "max": 240.0,
             "step": 0.1,
-            "tooltip": "Frame rate of the connected video. Set it and every sampled "
-                       "frame is labelled with its real timestamp, so the model "
-                       "writes 'At MM:SS.mmm' on actual times instead of made-up "
-                       "ones. 0 = unknown, frames are only numbered."})
+            "tooltip": "Frame rate of the connected video, which gives every "
+                       "sampled frame its real timestamp: the model then writes "
+                       "'At MM:SS.mmm' on actual times instead of made-up ones. 0 "
+                       "= the file's own rate for a VIDEO input; unknown for an "
+                       "IMAGE batch, whose frames are then only numbered."})
         optional["video_role"] = (VIDEO_ROLES, {
             "default": VIDEO_ROLES[0],
             "tooltip": "What the video is FOR, in MiniMax H3's own vocabulary. "
@@ -2002,7 +1359,7 @@ class LLMPromptStudio:
             "tooltip": "LM Studio only: drop the model from memory as soon as the "
                        "answer is in, so the VRAM is free for the Flux/SDXL model "
                        "further down the graph. Uses LM Studio's own API "
-                       "(/api/v1/models/unload, 0.3.30+), which lives next to the "
+                       "(/api/v1/models/unload, 0.4.0+), which lives next to the "
                        "base_url you typed. The next run loads the model again, so "
                        "leave it off while you iterate on a prompt: reloading costs "
                        "several seconds per run."})
@@ -2098,31 +1455,76 @@ class LLMPromptStudio:
                        "word."})
         return spec
 
-    # Always re-run when the seed changes (control_after_generate); fixed seed = cached.
+    @classmethod
+    def VALIDATE_INPUTS(cls, target_model=None):
+        """Let a card saved under an older name through; generate() renames it.
+        Naming the input here replaces ComfyUI's own "is it in the list" check,
+        so a name nobody knows is still refused. None: it comes from a wire."""
+        if target_model is None or current_name(target_model) in TEMPLATES:
+            return True
+        return "target_model: there is no card named '%s'" % (target_model,)
+
+    # Runs again when the seed changes (control_after_generate); fixed seed =
+    # cached, except in the two cases the inputs do not show.
     @classmethod
     def IS_CHANGED(cls, seed=0, unique_id=None, **kwargs):
-        # NaN never equals itself: a node that last sent a stand-in runs again.
-        if str(unique_id) in _DEGRADED:
+        graph, png = store.running()
+        scope = store.scope(unique_id, png, graph)
+        store.recall_result(png, graph, unique_id)
+        # The last output was a stand-in. NaN never equals itself.
+        if scope in _DEGRADED:
             return float("nan")
-        return seed
+        # A video wired since the last run has no prompt yet. One switched off
+        # keeps its prompt, so only a video that is NOT covered changes anything.
+        videos = _sequence_videos(graph, unique_id, png)
+        if not videos:
+            _COVERED.pop(scope, None)
+            return seed
+        covered = _COVERED.setdefault(scope, set())
+        covered |= videos
+        return "%s, videos %s" % (seed, sorted(covered))
 
     # ------------------------------------------------------------------ main
-    def generate(self, prompt=None, extra_pnginfo=None, **kw):
+    def generate(self, prompt=None, extra_pnginfo=None, unique_id=None, **kw):
+        kw["target_model"] = current_name(kw.get("target_model"))
+        scope = store.scope(unique_id, extra_pnginfo, prompt)
         # Sequence mode is on when a prompt_N (N >= 2) feeds a node that runs.
         # Otherwise nothing changes: one prompt, the extra outputs empty.
-        active = _active_videos(prompt, kw.get("unique_id"))
-        if any(k >= 2 for k in active):
-            return self._generate_sequence(active, extra_pnginfo, kw)
-        out = self._generate_single(**kw)
-        res = tuple(out["result"])
-        return {**out, "result": res + ("",) * (len(self.RETURN_TYPES) - len(res))}
+        videos = _sequence_videos(prompt, unique_id, extra_pnginfo)
+        try:
+            if videos:
+                out = self._generate_sequence(videos, scope, unique_id,
+                                              extra_pnginfo, kw)
+            else:
+                out = self._generate_single(_scope=scope, **kw)
+        except (LLMError, LLMOffline) as e:
+            # The run stops here, with the reason on screen. Handing the message
+            # on as a prompt had it drawn by the image model - and kept by the
+            # cache, long after the server was back.
+            raise RuntimeError(str(e)) from None
+
+        result = tuple(out["result"])
+        result += ("",) * (len(self.RETURN_TYPES) - len(result))
+        note = {"prompt": result[0], "target_model": kw["target_model"]}
+        note.update(out.pop("about", {}))
+        more = {str(k): result[k + 1] for k in range(2, MAX_VIDEOS + 1)
+                if result[k + 1]}
+        if more:
+            note["prompts"] = dict({"1": result[0]}, **more)
+        store.record_result(extra_pnginfo, prompt, unique_id, note)
+        # Lets the page tell a run it has not shown yet from one it has: the
+        # workflow may be in another tab when the answer comes.
+        out["ui"]["coco_run"] = [{"id": secrets.token_hex(6),
+                                  "workflow": store.workflow_id(extra_pnginfo),
+                                  "node": str(unique_id)}]
+        return {"ui": out["ui"], "result": result}
 
     def _generate_single(self, base_url, model, target_model, global_directives,
                  system_prompt, user_prompt, temperature, top_p, top_k, min_p,
                  repeat_penalty, max_tokens, seed, thinking, strip_before_tag,
                  keep_history, max_history_turns, reset_history, timeout,
                  image_analysis_size="original",
-                 api_key="", image=None, no_think_model="", unique_id=None,
+                 api_key="", image=None, no_think_model="",
                  audio=None, audio_role=AUDIO_ROLES[0], video=None,
                  video_stride=4, video_max_frames=8,
                  video_frame_size=VIDEO_FRAME_SIZES[0], video_fps=0.0,
@@ -2130,8 +1532,11 @@ class LLMPromptStudio:
                  enable_repeat_penalty=True, unload_after=False,
                  context_length=0, context_slots=0,
                  on_llm_offline=OFFLINE_MODES[0], story_mode=False,
-                 story_sheet="", reference_map="", enabled=True, _tail="",
-                 **pictures):
+                 story_sheet="", reference_map="", enabled=True,
+                 _scope="", _tail="", _part="", **pictures):
+        """One request, one prompt. Sequence mode calls this once per video, with
+        its own rules in ``_tail`` and ``_part`` saying what is asked for: "plan"
+        (not a prompt: nothing is tidied) or "video"."""
 
         # 00) LLM switched off (`enabled`): no request at all, the idea
         #    goes through as the prompt. Ctrl+B does not do this - a bypassed
@@ -2141,7 +1546,7 @@ class LLMPromptStudio:
         if not enabled:
             text = user_prompt or ""
             sheet = (story_sheet or "").strip() if story_mode else ""
-            print("[LLMPromptStudio] LLM switched off: user_prompt passed through")
+            print("[coco] LLM switched off: user_prompt passed through")
             return {"ui": {"text": ["⏻ LLM OFF - user_prompt passed through "
                                     "unchanged\n\n" + text],
                            "llm_disabled": [True]},
@@ -2152,27 +1557,31 @@ class LLMPromptStudio:
         #    Not with a picture or a video connected - what they show is part of
         #    the request and is not in the signature.
         sheet_in = (story_sheet or "").strip() if story_mode else ""
-        memo_key = str(unique_id)
         memo_sig = None
         if story_mode and image is None and video is None and audio is None \
-                and not any(v is not None for v in pictures.values()):
-            memo_sig = json.dumps(
+                and not any(v is not None for k, v in pictures.items()
+                            if _picture_slot(k)):
+            # Every setting that shapes the request; not the sheet, compared
+            # apart, nor what only concerns the server (timeout, unloading...).
+            memo_sig = store.digest(
                 [base_url, model, target_model, global_directives, system_prompt,
-                 user_prompt, temperature, top_p, top_k, min_p, repeat_penalty,
-                 max_tokens, seed, thinking, strip_before_tag, no_think_model,
-                 reference_map],
-                default=str)
-            hit = _STORY_MEMO.get(memo_key)
+                 user_prompt, temperature, top_p, top_k, min_p, enable_min_p,
+                 repeat_penalty, enable_repeat_penalty, max_tokens, seed,
+                 thinking, strip_before_tag, no_think_model, reference_map,
+                 audio_role, video_role])
+            hit = _STORY_MEMO.get(_scope)
             if hit and hit[0] == memo_sig and hit[1] == sheet_in:
-                return hit[2]
+                return dict(hit[2], ui=dict(hit[2]["ui"]))
 
         # 0bis) is anybody there? Checked before any picture is encoded or any
         #    lookup spends its own timeout on a server that is off.
-        last_key = _prompt_key(unique_id, target_model)
-        up, why = _server_reachable(base_url, api_key)
-        if not up:
-            return _offline_result(on_llm_offline, last_key, unique_id,
+        def offline(why):
+            return _offline_result(on_llm_offline, _scope, target_model,
                                    user_prompt, base_url, why, sheet_in)
+
+        up, why = reachable(base_url, api_key)
+        if not up:
+            return offline(why)
 
         # 1) encode the connected images first: how many there are is a fact the
         #    system prompt has to state, otherwise the model reads <Picture 3> in
@@ -2185,36 +1594,33 @@ class LLMPromptStudio:
                         if _picture_slot(k)), key=lambda kv: kv[0])
         slots = [image] + [v for _, v in extra]
         picture_urls = _collect_pictures(slots, image_analysis_size)
-        frames, frame_total = _collect_video_frames(
+        frames, frame_total, video_fps = _collect_video_frames(
             video, video_stride, video_max_frames, video_frame_size, video_fps)
 
         # 2) resolve the system prompt (fallback to preset if empty), then add
         #    the asset manifests and the user's global directives so they apply
         #    to every target model.
-        sys_prompt = system_prompt.strip() or get_template(target_model)
+        sys_prompt = (system_prompt or "").strip() or get_template(target_model)
         sys_prompt += "\n\n" + _picture_manifest(len(picture_urls))
         audio_note = _audio_manifest(audio is not None, audio_role)
         if audio_note:
             sys_prompt += "\n\n" + audio_note
-            print("[LLMPromptStudio] audio declared as <Audio 1>: %s" % audio_role)
+            print("[coco] audio declared as <Audio 1>: %s" % audio_role)
         video_note = _video_manifest(video is not None, video_role, len(frames),
                                      frame_total, video_fps)
         if video_note:
             sys_prompt += "\n\n" + video_note
-            print("[LLMPromptStudio] video declared as <Video 1>: %s (%d frames sent)"
+            print("[coco] video declared as <Video 1>: %s (%d frames sent)"
                   % (video_role, len(frames)))
         ref_note = _reference_map_block(reference_map)
         if ref_note:
             sys_prompt += "\n\n" + ref_note
-            print("[LLMPromptStudio] reference map declared (%d line(s))"
+            print("[coco] reference map declared (%d line(s))"
                   % len([l for l in reference_map.splitlines() if l.strip()]))
         gd = (global_directives or "").strip()
         if gd:
-            sys_prompt = (
-                sys_prompt
-                + "\n\n[GLOBAL DIRECTIVES - always apply these on top of everything "
-                + "above]\n" + gd
-            )
+            sys_prompt += ("\n\n[GLOBAL DIRECTIVES - always apply these on top of "
+                           "everything above]\n" + gd)
 
         # 2bis) story mode: the rules and the sheet as it stands go last, so the
         #    layout they ask for is the final word on what to output.
@@ -2224,88 +1630,52 @@ class LLMPromptStudio:
         if _tail:
             sys_prompt += "\n\n" + _tail
 
-        # 3) thinking control. The model is resolved FIRST because "off" may have
-        #    to call a different one: on DeepSeek-style servers the reasoning mode
-        #    is chosen by the alias, and a request that stays silent means ON.
-        resolved_model = _resolve_model(base_url, api_key, model, timeout)
-        # What the family is read from - see _family_name. Re-read after "off"
-        # has picked its model, which may be another one.
-        family = _family_name(base_url, api_key, resolved_model, timeout)
-        user_text = user_prompt
-        extra_template_kwargs = None
-        extra_payload = {}
-        if thinking.startswith("off"):
-            resolved_model = _no_think_model(base_url, api_key, resolved_model,
-                                             no_think_model, timeout)
-            family = _family_name(base_url, api_key, resolved_model, timeout)
-            extra_template_kwargs = dict(_TEMPLATE_THINK_KWARGS[False])
-            if _looks_deepseek(family) or (no_think_model or "").strip():
-                # /no_think is a Qwen3 chat-template trigger; DeepSeek has no such
-                # rule and would read it as part of the idea. Its proxies take the
-                # Anthropic-style block instead.
-                extra_payload["thinking"] = {"type": "disabled"}
-            elif _has_think_trigger(family):
-                user_text = user_text.rstrip() + " /no_think"
-        elif thinking.startswith("on"):
-            extra_template_kwargs = dict(_TEMPLATE_THINK_KWARGS[True])
-            level = _THINKING_EFFORT.get(thinking)
-            if level:
-                ctk_extra, payload_extra = _effort_fields(family, level)
-                extra_template_kwargs.update(ctk_extra)
-                extra_payload.update(payload_extra)
-            if _looks_deepseek(family):
-                extra_payload["thinking"] = {"type": "enabled"}
-            elif _has_think_trigger(family):
-                user_text = user_text.rstrip() + " /think"
+        # 3) which model to call. "off" may have to call a different one: on
+        #    DeepSeek-style servers the reasoning mode is chosen by the name.
+        resolved = called = resolve_model(base_url, api_key, model, timeout)
+        off = thinking.startswith("off")
+        if off:
+            called = chat.no_think_model(base_url, api_key, resolved, no_think_model,
+                                         timeout)
 
-        # 4) build the user message content (text, + pictures for vision models).
-        #    Each label is sent right BEFORE its own image so the model binds the
-        #    two: <Picture N> is the reference label H3 uses in its prompt format,
-        #    which lets the LLM cite an exact image instead of "the second one".
-        #    The video frames follow the pictures, each one carrying its own
-        #    position in the clip, so the model reads them as one timeline rather
-        #    than as extra reference images.
-        if picture_urls or frames:
-            user_content = [{"type": "text", "text": user_text}]
-            for n, url in enumerate(picture_urls, 1):
-                user_content.append({"type": "text", "text": "<Picture %d>:" % n})
-                user_content.append({"type": "image_url", "image_url": {"url": url}})
-            for label, url in frames:
-                user_content.append({"type": "text", "text": label})
-                user_content.append({"type": "image_url", "image_url": {"url": url}})
-            if picture_urls:
-                print("[LLMPromptStudio] sending %d picture(s) as <Picture 1>..<Picture %d>"
-                      % (len(picture_urls), len(picture_urls)))
-        else:
-            user_content = user_text
+        # 4) the pictures and frames of the user message. Each label is sent
+        #    right BEFORE its own image so the model binds the two: <Picture N>
+        #    is the reference label H3 uses in its prompt format, which lets the
+        #    LLM cite an exact image instead of "the second one". The video
+        #    frames follow the pictures, each one carrying its own position in
+        #    the clip, so the model reads them as one timeline rather than as
+        #    extra reference images.
+        media = []
+        for label, url in [("<Picture %d>:" % n, url)
+                           for n, url in enumerate(picture_urls, 1)] + frames:
+            media += [{"type": "text", "text": label},
+                      {"type": "image_url", "image_url": {"url": url}}]
+        if picture_urls:
+            print("[coco] sending %d picture(s) as <Picture 1>..<Picture %d>"
+                  % (len(picture_urls), len(picture_urls)))
 
-        # 5) assemble messages (with optional history)
-        hist_key = str(unique_id) if unique_id is not None else "_default"
+        # 5) the past turns, when asked for. Story mode has the sheet for a
+        #    memory; old turns next to it would be a second, staler version of
+        #    the same facts.
         if reset_history:
-            _HISTORY.pop(hist_key, None)
-
+            _HISTORY.pop(_scope, None)
         keep_msgs = max(0, int(max_history_turns)) * 2
-        messages = [{"role": "system", "content": sys_prompt}]
-        # Story mode has the sheet for a memory; old turns next to it would be a
-        # second, staler version of the same facts.
         keep_history = keep_history and not story_mode
-        if keep_history and keep_msgs:
-            hist = _HISTORY.get(hist_key, [])
-            messages.extend(hist[-keep_msgs:])
-        messages.append({"role": "user", "content": user_content})
+        past = (list(_HISTORY.get(_scope, []))[-keep_msgs:]
+                if keep_history and keep_msgs else [])
 
-        # 6) build the request payload. Only the OpenAI fields are always sent:
-        #    top_k, min_p and the two penalty spellings are extensions, and a
-        #    server that validates its request body answers 400 on the one it
-        #    does not know. Sending them only when they actually DO something
-        #    keeps a strict backend happy without costing anything - a neutral
-        #    value is a no-op on the backends that accept it anyway. The two
-        #    enable_* switches are the manual override of that rule: off means
-        #    never sent, so a tuned value can stay on the slider while the field
-        #    itself is kept out of a request the backend would refuse.
+        # 6) the request. Only the OpenAI fields are always sent: top_k, min_p
+        #    and the two penalty spellings are extensions, and a server that
+        #    validates its request body answers 400 on the one it does not know.
+        #    Sending them only when they actually DO something keeps a strict
+        #    backend happy without costing anything - a neutral value is a no-op
+        #    on the backends that accept it anyway. The two enable_* switches are
+        #    the manual override of that rule: off means never sent, so a tuned
+        #    value can stay on the slider while the field itself is kept out of a
+        #    request the backend would refuse.
         payload = {
-            "model": resolved_model,
-            "messages": messages,
+            "model": called,
+            "messages": [],
             "temperature": float(temperature),
             "top_p": float(top_p),
             "max_tokens": int(max_tokens),
@@ -2319,93 +1689,89 @@ class LLMPromptStudio:
         if enable_repeat_penalty and abs(float(repeat_penalty) - 1.0) > 1e-9:
             payload["repetition_penalty"] = float(repeat_penalty)  # vLLM & co
             payload["repeat_penalty"] = float(repeat_penalty)      # llama.cpp
-        if extra_template_kwargs is not None:
-            # vLLM/SGLang pass this through to the chat template: enable_thinking
-            # for Qwen3.x and GLM, thinking for DeepSeek V3.1+. A template simply
-            # ignores the name it does not use.
-            payload["chat_template_kwargs"] = extra_template_kwargs
-        # top-level reasoning switch for DeepSeek-compatible servers and proxies
-        payload.update(extra_payload)
 
-        url = _endpoint(base_url, "/chat/completions")
+        def build(how, chunks):
+            """The payload for one way of asking to think (thinking.Ask)."""
+            text = user_prompt or ""
+            if how.suffix:
+                text = text.rstrip() + how.suffix
+            content = [{"type": "text", "text": text}] + media if media else text
+            return dict(payload, messages=[
+                {"role": "system", "content": system_content(sys_prompt, how, chunks)}
+            ] + past + [{"role": "user", "content": content}])
 
         # 6bis) load -> prompt -> unload: when the model is to be dropped after
         #    the run it also has to be there before it, so the pair is explicit.
         #    A context size is asked for here too, since it can only be chosen
         #    while loading. Loading a big model can take minutes, far more than
         #    a chat timeout sized for generation, hence the floor of 5 minutes.
-        ctx_len, ctx_slots = max(0, int(context_length)), max(0, int(context_slots))
-        if unload_after or ctx_len or ctx_slots:
-            _load_model(base_url, api_key, resolved_model, max(int(timeout), 300),
-                        ctx_len, ctx_slots)
+        size = max(0, int(context_length)), max(0, int(context_slots))
+        if unload_after or any(size):
+            load_model(base_url, api_key, called, max(int(timeout), 300), *size)
 
-        # 7) call the server, retrying once without the extension fields
+        # 7) ask. What a server refuses is dropped or said another way (chat.py).
         try:
-            result, err = _post_chat(url, payload, api_key, timeout)
-            # The list to pick from holds every model on disk, so the pick may
-            # well be one that is not in memory - and a server with
-            # just-in-time loading off answers 404 rather than loading it.
-            # Load it once and ask again; _load_model returns immediately if
-            # the model turns out to be there after all.
-            if err and _looks_unloaded(err):
-                print("[LLMPromptStudio] '%s' is not in memory; loading it and "
-                      "asking again" % resolved_model)
-                _load_model(base_url, api_key, resolved_model,
-                            max(int(timeout), 300), ctx_len, ctx_slots)
-                result, err = _post_chat(url, payload, api_key, timeout)
-            if err:
-                print(err)
-                return _ui_result(err, err, sheet_in, error=True)
+            result, notes = chat.ask(
+                base_url, api_key, called, thinking, build, timeout, size,
+                no_think_alias=off and bool((no_think_model or "").strip()))
+        except LLMError as e:
+            print("[coco]", e)
+            raise
         except Exception as e:
             # Gone in the middle of the run? A timeout on a server that still
-            # answers is a slow generation, not an offline one, and stays an
-            # error - so the server is asked again rather than guessed from e.
-            up, why = _server_reachable(base_url, api_key)
+            # answers is a slow generation, not an offline one - so the server
+            # is asked again rather than guessed from e.
+            up, why = reachable(base_url, api_key)
             if not up:
-                return _offline_result(on_llm_offline, last_key, unique_id,
-                                       user_prompt, base_url, why, sheet_in)
-            msg = "[LLM ERROR] %s\nURL: %s\n%s" % (e, url, traceback.format_exc())
-            print(msg)
-            return _ui_result(msg, msg, sheet_in, error=True)
+                return offline(why)
+            reason = getattr(e, "reason", e)
+            if isinstance(reason, (TimeoutError, socket.timeout)):
+                raise LLMError(
+                    "The LLM did not finish within timeout = %d s. A model being "
+                    "loaded, a long thinking or a big max_tokens can take more: "
+                    "raise timeout in the advanced settings." % int(timeout))
+            raise LLMError("The LLM request failed: %s: %s\nAddress: %s"
+                           % (type(e).__name__, reason, base_url))
 
-        # 8) extract the text
+        # 8) extract the text. Some servers keep the reasoning out of content, in
+        #    a field of its own. It is never part of the prompt, but it belongs
+        #    in raw_response, which is there to show what the LLM really did.
         try:
             choice = result["choices"][0]
             message = choice["message"]
-            raw = message.get("content") or ""
-            # Some servers keep the reasoning out of content, in a field of their
-            # own. It is never part of the prompt, but it IS what came back when
-            # content is empty, which is the only thing it is read for here.
-            reasoning = (message.get("reasoning_content")
-                         or message.get("reasoning") or "")
-            finish = choice.get("finish_reason") or ""
+            answer, thoughts = message_texts(message.get("content"))
+            thoughts = str(message.get("reasoning_content")
+                           or message.get("reasoning") or thoughts or "")
+            cut_short = choice.get("finish_reason") == "length"
         except Exception:
-            msg = "[LLM ERROR] Unexpected response shape:\n" + json.dumps(result)[:2000]
-            print(msg)
-            return _ui_result(msg, msg, sheet_in, error=True)
+            raise LLMError("The LLM server sent an answer of an unknown form:\n"
+                           + json.dumps(result)[:1500])
+        raw = ("<think>\n%s\n</think>\n\n%s" % (thoughts.strip(), answer)
+               if thoughts.strip() else answer)
 
-        if finish == "length":
-            print("[LLMPromptStudio] the answer was cut at max_tokens (%d); "
-                  "thinking is spent from that same budget" % int(max_tokens))
-
-        cleaned = _strip_before_tags(raw, strip_before_tag)
+        cleaned = strip_before_tags(answer, strip_before_tag)
+        if (strip_before_tag or "").strip() and never_finished_thinking(cleaned):
+            cleaned = ""
         if not cleaned.strip():
             # What a thinking model out of budget returns: a reasoning block and
-            # no answer - either inside content, where the cut tag then leaves
-            # nothing, or in a reasoning field with content empty. Saying so
-            # beats handing an empty prompt to the image model down the graph.
+            # no answer. Saying so beats handing an empty prompt to the image
+            # model down the graph.
             why = ("the answer was cut at max_tokens = %d" % int(max_tokens)
-                   if finish == "length" else
-                   "the whole answer is a reasoning block"
-                   if (raw.strip() or reasoning) else
+                   if cut_short else
+                   "the whole answer is a reasoning block" if raw.strip() else
                    "the response carried no text at all")
-            msg = ("[LLM ERROR] No prompt came back: %s.\nRaise max_tokens, pick a "
-                   "lower thinking level, or turn thinking off - the reasoning "
-                   "block is spent from the same token budget as the prompt."
-                   % why)
-            print(msg)
-            return _ui_result(msg, raw or reasoning or json.dumps(result)[:2000],
-                              sheet_in, error=True)
+            raise LLMError(
+                "No prompt came back: %s.\nRaise max_tokens, pick a lower thinking "
+                "level, or turn thinking off - the reasoning is spent from the "
+                "same token budget as the prompt.%s"
+                % (why, "\n\nIts last words: ..." + raw.strip()[-300:]
+                   if raw.strip() else ""))
+        # What is wrong with this very answer, said at every run; the notes are
+        # about the settings, and the page shows each of them once.
+        warnings = []
+        if cut_short:
+            warnings.append("The answer was cut at max_tokens = %d: the prompt "
+                            "may stop short." % int(max_tokens))
 
         # 8a) story mode: the answer is a sheet and a prompt. Only the prompt
         #    goes down the graph; the sheet goes back to its widget.
@@ -2415,13 +1781,12 @@ class LLMPromptStudio:
             if not story_prompt:
                 # A sheet and nothing after it: the budget ran out halfway.
                 # Sending the sheet on as the prompt would be worse than saying so.
-                msg = ("[LLM ERROR] Story mode: the answer has a sheet but no "
-                       "[PROMPT] part%s.\nRaise max_tokens - the sheet and the "
-                       "prompt are both written from it. The sheet was left as "
-                       "it was." % (" (cut at max_tokens = %d)" % int(max_tokens)
-                                    if finish == "length" else ""))
-                print(msg)
-                return _ui_result(msg, raw, sheet_in, error=True)
+                raise LLMError(
+                    "Story mode: the answer has a sheet but no [PROMPT] part%s.\n"
+                    "Raise max_tokens - the sheet and the prompt are both written "
+                    "from it. The sheet was left as it was."
+                    % (" (cut at max_tokens = %d)" % int(max_tokens)
+                       if cut_short else ""))
             cleaned = story_prompt
             if new_sheet:
                 sheet_out = new_sheet
@@ -2430,34 +1795,44 @@ class LLMPromptStudio:
                 # prompt and the sheet stays, rather than losing the story.
                 story_note = ("the answer did not follow the [SHEET]/[PROMPT] "
                               "layout; the sheet was left as it was")
-                print("[LLMPromptStudio] story mode: " + story_note)
+                print("[coco] story mode: " + story_note)
 
-        # 8ter) Ideogram 4 reads one JSON layout with a fixed key order; a local
-        #    LLM fences it, pretty-prints it, keeps the aspect_ratio key. Put it
-        #    back in the trained form - see ideogram4_json.py. An answer with no
-        #    JSON in it goes on as written: guessing would hide the problem.
+        # 8b) what the target model needs done to the text.
+        negative = ""
         keep_boxes = IDEOGRAM4_JSON_CARDS.get(target_model)
-        if keep_boxes is not None:
+        if _part == "plan":
+            pass
+        elif keep_boxes is not None:
+            # Ideogram 4 reads one JSON layout with a fixed key order; a local
+            # LLM fences it, pretty-prints it, keeps the aspect_ratio key. Put it
+            # back in the trained form - see ideogram4_json.py. An answer with no
+            # JSON in it goes on as written: guessing would hide the problem.
             try:
-                cleaned, ratio, notes = tidy_caption(cleaned, keep_boxes)
+                cleaned, ratio, changes = tidy_caption(cleaned, keep_boxes)
                 if ratio:
-                    print("[LLMPromptStudio] Ideogram 4: caption planned for %s - "
-                          "give the latent that aspect ratio" % ratio)
-                for note in notes:
-                    print("[LLMPromptStudio] Ideogram 4: " + note)
+                    notes.append("Ideogram 4: caption planned for %s - give the "
+                                 "latent that aspect ratio" % ratio)
+                for change in changes:
+                    print("[coco] Ideogram 4: " + change)
             except ValueError as e:
-                print("[LLMPromptStudio] Ideogram 4: no valid JSON caption in the "
-                      "answer (%s); passed on as written%s" % (
-                          e, " - it was cut at max_tokens" if finish == "length"
-                          else ""))
+                warnings.append("Ideogram 4: no valid JSON caption in the answer "
+                                "(%s); passed on as written." % e)
+        elif "lyrics" not in target_model:
+            cleaned, negative = split_negative(cleaned)
+            if target_model in TAG_CARDS:
+                cleaned = escape_parentheses(cleaned)
 
-        # 8bis) a real prompt: it is what a later offline run falls back on.
-        _remember_prompt(last_key, cleaned)
-        _DEGRADED.discard(str(unique_id))
+        # 8c) a real prompt: it is what a later offline run falls back on, and
+        #    this model is what "(auto)" may have to go back to.
+        remember_model(base_url, resolved)
+        if not _part:
+            store.LAST_PROMPTS.put("%s|%s" % (_scope, target_model),
+                                   {"prompt": cleaned})
+            _DEGRADED.discard(_scope)
 
         # 9) update history (store text turns only)
         if keep_history:
-            turn = _HISTORY.setdefault(hist_key, [])
+            turn = _HISTORY.setdefault(_scope, [])
             # The idea WITHOUT the /no_think trigger, and the answer without its
             # reasoning block: a thinking block belongs to the turn that produced
             # it, and Qwen's own guidance is to keep it out of the history. It
@@ -2465,68 +1840,85 @@ class LLMPromptStudio:
             turn.append({"role": "user", "content": user_prompt})
             turn.append({"role": "assistant", "content": cleaned})
             # keep stored memory bounded to the requested number of turns
-            if keep_msgs == 0:
-                turn.clear()
-            elif len(turn) > keep_msgs:
-                del turn[: len(turn) - keep_msgs]
+            del turn[: max(0, len(turn) - keep_msgs)]
 
-        # 10) the whole prompt is in hand: only NOW may the model go. Every
-        #     return above leaves it loaded on purpose - a run that failed is
-        #     one you are about to launch again, and unloading first would make
-        #     the next try pay a full reload of the model it never used.
+        # 10) the whole prompt is in hand: only NOW may the model go. A run that
+        #     failed never gets here, on purpose: it is one you are about to
+        #     launch again, and unloading first would make the next try pay a
+        #     full reload of the model it never used.
         if unload_after:
-            _unload_model(base_url, api_key, resolved_model, timeout)
+            unload_model(base_url, api_key, called, timeout)
 
-        # ui preview shows the CLEANED prompt (no thinking); raw stays on output 2
-        out = _ui_result(cleaned, raw, sheet_out)
+        # The preview shows the cleaned prompt (no thinking), and the negative
+        # that was taken out of it; raw stays on output 2.
+        out = {"ui": {"text": [cleaned + ("\n\nNegative prompt: " + negative
+                                          if negative else "")]},
+               "result": (cleaned, raw, sheet_out),
+               "about": dict({"llm": called},
+                             **({"negative": negative} if negative else {}))}
+        if notes:
+            out["ui"]["llm_note"] = notes
+        if warnings:
+            out["ui"]["llm_warn"] = warnings
         if story_mode:
             # The front-end writes this back into the story_sheet widget.
             out["ui"]["story_sheet"] = [sheet_out]
             if story_note:
                 out["ui"]["story_note"] = [story_note]
             if memo_sig:
-                _STORY_MEMO[memo_key] = (memo_sig, sheet_out, out)
+                _STORY_MEMO[_scope] = (memo_sig, sheet_out,
+                                       dict(out, ui=dict(out["ui"])))
         return out
 
-
     # ------------------------------------------------------------ sequence
-    def _generate_sequence(self, active, extra_pnginfo, kw):
+    def _generate_sequence(self, active, scope, unique_id, png, kw):
         """One prompt per active video (see the sequence mode notes above).
 
         Every LLM call goes through _generate_single, so pictures, thinking,
-        loading and retries behave exactly as for one prompt. The calls run
-        under their own id, so they never touch this node's chat history or
-        the prompt kept for the offline fallback.
+        loading and retries behave exactly as for one prompt.
         """
-        uid = kw.get("unique_id")
         user_prompt = kw.get("user_prompt") or ""
         target = kw.get("target_model") or ""
         story = (kw.get("story_sheet") or "").strip() if kw.get("story_mode") else ""
         if kw.get("story_mode"):
-            print("[LLMPromptStudio] sequence mode: story mode is not used, the "
-                  "sequence sheet is the memory")
+            print("[coco] sequence mode: story mode is not used, the sequence "
+                  "sheet is the memory")
 
-        sheet_in = _workflow_sheet(extra_pnginfo, uid)
-        if sheet_in is None:
-            sheet_in = _seq_sheets().get(str(uid), "")
+        asked = store.digest([user_prompt, target, kw.get("system_prompt"),
+                              kw.get("global_directives"), kw.get("reference_map")])
+        sheet_in, planned = _load_sheet(png, unique_id, scope, asked)
         bible, plan, prompts = _parse_sequence(sheet_in)
-        total = min(MAX_VIDEOS, max([max(active)] + list(plan) + list(prompts)))
+        # How many videos? The active ones, plus those already written that are
+        # still wired: switching a video off does not take it out of the story,
+        # pulling its wire does. A plan line is no proof of a video: small models
+        # like to add "one more", and each run used to believe them.
+        wired = _wired_videos(png, unique_id)
+        written = {k for k in prompts if wired is None or k in wired}
+        total = min(MAX_VIDEOS, max(active | written))
+        plan = {k: v for k, v in plan.items() if k <= total}
+        prompts = {k: v for k, v in prompts.items() if k <= total}
         active = sorted(k for k in active if k <= total)
-        print("[LLMPromptStudio] sequence of %d video(s); writing %s"
+        print("[coco] sequence of %d video(s); writing %s"
               % (total, ", ".join(map(str, active))))
+
+        notes, warnings, about = [], [], {}
 
         def result(texts, raw, preview, ui_extra):
             res = [texts.get(1, ""), raw, story] + [
                 texts.get(k, "") for k in range(2, MAX_VIDEOS + 1)]
             ui = {"text": [preview], "sequence_videos": active}
+            if notes:
+                ui["llm_note"] = notes
+            if warnings:
+                ui["llm_warn"] = warnings
             ui.update(ui_extra)
-            return {"ui": ui, "result": tuple(res)}
+            return {"ui": ui, "result": tuple(res), "about": about}
 
         def typed_text():
             # The user's own words per video, when they name the videos.
             parts = _split_by_video(user_prompt)
             return {k: (parts.get(k, "") if parts else user_prompt)
-                    for k in range(1, MAX_VIDEOS + 1)}
+                    for k in range(1, total + 1)}
 
         # LLM switched off: the prompts of the sheet, so the windows / clips
         # can be redone without the LLM; the user's text (cut per video when it
@@ -2534,7 +1926,7 @@ class LLMPromptStudio:
         if not kw.get("enabled", True):
             typed = typed_text()
             texts = {k: prompts.get(k) or typed.get(k, "")
-                     for k in range(1, MAX_VIDEOS + 1)}
+                     for k in range(1, total + 1)}
             mine = [k for k in range(1, total + 1) if not prompts.get(k)]
             head = "⏻ LLM OFF - prompts of the sequence sheet" + (
                 " (your text for video %s)" % ", ".join(map(str, mine))
@@ -2553,7 +1945,7 @@ class LLMPromptStudio:
                 head = ("🎬 Sequence of %d videos - nothing rewritten: "
                         "rewrite_videos (%s) names no wired video"
                         % (total, kw.get("rewrite_videos")))
-                print("[LLMPromptStudio] " + head)
+                print("[coco] " + head)
                 return result(prompts, head,
                               _sequence_preview(head, total, prompts, []), {})
 
@@ -2561,21 +1953,21 @@ class LLMPromptStudio:
         mode = kw.get("on_llm_offline") or OFFLINE_MODES[0]
 
         def offline(why):
-            _DEGRADED.add(str(uid))
             head = "[LLM OFFLINE] %s is unreachable (%s)" % (base_url, why)
             if mode.startswith("stop"):
-                raise RuntimeError(head)
+                raise LLMOffline(head)
             if mode.startswith("pass"):
                 texts, note = typed_text(), "user_prompt passed through unchanged"
             else:
                 missing = [k for k in active if not prompts.get(k)]
                 if missing:
-                    raise RuntimeError(
+                    raise LLMOffline(
                         head + "\nThe sequence sheet has no earlier prompt for "
                         "video %s to reuse: run it once with the LLM up, or set "
                         "on_llm_offline to pass the user_prompt through."
                         % ", ".join(map(str, missing)))
                 texts, note = prompts, "reused the prompts of the sequence sheet"
+            _DEGRADED.add(scope)
             msg = "%s - %s" % (head, note)
             print(msg)
             return result(texts, msg,
@@ -2583,81 +1975,83 @@ class LLMPromptStudio:
                                             texts, active),
                           {"llm_offline": [msg]})
 
-        up, why = _server_reachable(base_url, api_key)
+        up, why = reachable(base_url, api_key)
         if not up:
             return offline(why)
 
-        sub = dict(kw)
-        sub.update(story_mode=False, keep_history=False, reset_history=False,
-                   unique_id="%s#sequence" % uid, enabled=True,
-                   on_llm_offline="stop with an error", unload_after=False)
+        sub = dict(kw, story_mode=False, keep_history=False, reset_history=False,
+                   enabled=True, on_llm_offline="stop with an error",
+                   unload_after=False)
+        sub.pop("rewrite_videos", None)
 
-        def ask(what, **over):
-            call = dict(sub)
-            call.update(over)
+        def ask(part, what, **over):
+            check_cancelled()
             try:
-                out = self._generate_single(**call)
-            except RuntimeError as e:
-                if "[LLM OFFLINE]" in str(e):
-                    return None, None
-                raise
-            text, raw = out["result"][0], out["result"][1]
-            if out["ui"].get("llm_error"):
-                raise RuntimeError("[LLM ERROR] Sequence mode, %s:\n%s" % (what, text))
-            return text, raw
+                out = self._generate_single(_part=part, **dict(sub, **over))
+            except LLMError as e:
+                raise LLMError("Sequence mode, %s: %s" % (what, e)) from None
+            about.update({k: v for k, v in out["about"].items() if k == "llm"})
+            for note in out["ui"].get("llm_note", []):
+                if note not in notes:
+                    notes.append(note)
+            warnings.extend("%s: %s" % (what, w)
+                            for w in out["ui"].get("llm_warn", []))
+            return out["result"][0], out["result"][1]
 
         raws = []
-        # 1) the plan: only when there is none yet, or the request changed.
-        sig = json.dumps([user_prompt, target, kw.get("system_prompt"),
-                          kw.get("global_directives"), kw.get("reference_map"),
-                          total], default=str)
-        if (not bible or any(k not in plan for k in range(1, total + 1))
-                or _SEQ_PLANNED.get(str(uid)) != sig):
-            text, raw = ask("the plan",
-                            system_prompt="You plan a sequence of videos for %s."
-                                          % target,
-                            _tail=_plan_block(total, target, bible, plan))
-            if text is None:
-                return offline("gone in the middle of the run")
-            new_bible, new_plan, _ = _parse_sequence(text)
-            if not new_plan:
-                raise RuntimeError(
-                    "[LLM ERROR] Sequence mode: the plan came back without its "
-                    "[PLAN] part. Raise max_tokens (the plan of every video is "
-                    "written from it) or lower the thinking level.\n\n" + raw)
-            bible = new_bible or bible
-            plan.update(new_plan)
-            _SEQ_PLANNED[str(uid)] = sig
-            raws.append("[PLAN]\n" + raw)
+        new_prompts = dict(prompts)
+        try:
+            # 1) the plan: only when there is none yet, or the request changed.
+            #    The signature is kept with the sheet, so redoing one video after
+            #    a restart does not pay for a new plan of the whole story.
+            signature = store.digest([asked, total])
+            if (not bible or any(k not in plan for k in range(1, total + 1))
+                    or planned != signature):
+                text, raw = ask("plan", "the plan",
+                                system_prompt="You plan a sequence of videos for %s."
+                                              % target,
+                                _tail=_plan_block(total, target, bible, plan))
+                new_bible, new_plan, _ = _parse_sequence(text)
+                if not new_plan:
+                    raise LLMError(
+                        "Sequence mode: the plan came back without its [PLAN] part. "
+                        "Raise max_tokens (the plan of every video is written from "
+                        "it) or lower the thinking level.\n\n" + raw[:1500])
+                bible = new_bible or bible
+                plan.update({k: v for k, v in new_plan.items() if k <= total})
+                raws.append("[PLAN]\n" + raw)
 
-        # 2) one call per active video, in order, so each one starts from the
-        #    prompt just written before it.
-        for i, k in enumerate(active):
-            prev = prompts.get(k - 1)
-            nxt = prompts.get(k + 1) if (k + 1) not in active else None
-            line = plan.get(k) or ("(the plan has no line for this video: "
-                                   "continue the story naturally)")
-            over = {"user_prompt": "Write the prompt for VIDEO %d: %s" % (k, line),
-                    "_tail": _write_block(k, total, bible, plan, prev, nxt,
-                                          user_prompt)}
-            if i == len(active) - 1:
-                over["unload_after"] = kw.get("unload_after", False)
-            text, raw = ask("video %d" % k, **over)
-            if text is None:
-                return offline("gone in the middle of the run")
-            prompts[k] = _clean_video_prompt(text, k)
-            raws.append("[VIDEO %d]\n%s" % (k, raw))
+            # 2) one call per active video, in order, so each one starts from the
+            #    prompt just written before it.
+            for i, k in enumerate(active):
+                prev = new_prompts.get(k - 1)
+                nxt = new_prompts.get(k + 1) if (k + 1) not in active else None
+                line = plan.get(k) or ("(the plan has no line for this video: "
+                                       "continue the story naturally)")
+                text, raw = ask(
+                    "video", "video %d" % k,
+                    user_prompt="Write the prompt for VIDEO %d: %s" % (k, line),
+                    _tail=_write_block(k, total, bible, plan, prev, nxt, user_prompt),
+                    unload_after=(bool(kw.get("unload_after"))
+                                  and i == len(active) - 1))
+                new_prompts[k] = _clean_video_prompt(text, k)
+                raws.append("[VIDEO %d]\n%s" % (k, raw))
+        except LLMOffline:
+            return offline("gone in the middle of the run")
 
+        prompts = new_prompts
         sheet = _build_sequence(bible, plan, prompts)
-        _remember_sheet(uid, sheet)
-        _DEGRADED.discard(str(uid))
+        store.SEQUENCES.put(_sheet_key(png, unique_id, scope),
+                            {"sheet": sheet, "plan": signature, "asked": asked})
+        _DEGRADED.discard(scope)
         kept = [k for k in range(1, total + 1) if k not in active]
         head = "🎬 Sequence of %d videos - written now: %s%s" % (
             total, ", ".join(map(str, active)),
             " - kept: " + ", ".join(map(str, kept)) if kept else "")
         return result(prompts, "\n\n".join(raws),
                       _sequence_preview(head, total, prompts, active),
-                      {"sequence_sheet": [sheet]})
+                      {"sequence_sheet": [sheet], "sequence_plan": [signature]})
+
 
 # Settings one rarely touches, folded away on the node (INPUT_TYPES).
 _FOLDED = (

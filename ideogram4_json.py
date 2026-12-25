@@ -34,6 +34,8 @@ _ELEMENT_ORDER = {
     "obj": ("type", "bbox", "desc", "color_palette"),
     "text": ("type", "bbox", "text", "desc", "color_palette"),
 }
+_CAPTION_KEYS = ("compositional_deconstruction", "high_level_description",
+                 "style_description")
 _PALETTE_MAX_IMAGE = 16
 _PALETTE_MAX_ELEMENT = 5
 
@@ -42,22 +44,40 @@ _FENCE = re.compile(r"^\s*```[A-Za-z]*\s*|\s*```\s*$")
 _TRAILING_COMMA = re.compile(r",(\s*[}\]])")
 
 
+def _objects(text: str):
+    """Every complete JSON object of ``text``, whatever is written around them."""
+    # strict=False lets a raw line break inside a string through: the LLM meant
+    # \n, and dumping the result writes it as \n.
+    decoder = json.JSONDecoder(strict=False)
+    at = text.find("{")
+    while at != -1:
+        try:
+            found, end = decoder.raw_decode(text, at)
+        except json.JSONDecodeError:
+            at = text.find("{", at + 1)
+            continue
+        yield found
+        at = text.find("{", end)
+
+
 def _parse(text: str):
-    """The JSON object in ``text``, from its first ``{`` to its last ``}``."""
+    """The caption in ``text``: the JSON object that has a caption's keys.
+
+    A sentence around it may hold braces of its own ("here is {the} JSON"), and a
+    caption with a mistake in it still holds sound smaller objects: neither must
+    be taken for the caption.
+    """
     t = _FENCE.sub("", text or "")
-    start, end = t.find("{"), t.rfind("}")
-    if start == -1 or end <= start:
+    if "{" not in t:
         raise ValueError("no JSON object in the answer")
-    body = t[start:end + 1]
-    # strict=False lets a raw line break inside a string through: the LLM
-    # meant \n, and dumping the result writes it as \n.
-    try:
-        return json.loads(body, strict=False)
-    except json.JSONDecodeError:
-        # The one slip worth mending: a comma before a closing bracket. It
-        # could in theory sit inside a string, but ", ]" in a caption is far
-        # rarer than a small model's trailing comma.
-        return json.loads(_TRAILING_COMMA.sub(r"\1", body), strict=False)
+    # The one slip worth mending: a comma before a closing bracket. It could in
+    # theory sit inside a string, but ", ]" in a caption is far rarer than a
+    # small model's trailing comma.
+    for version in (t, _TRAILING_COMMA.sub(r"\1", t)):
+        for found in _objects(version):
+            if any(k in found for k in _CAPTION_KEYS):
+                return found
+    raise ValueError("no complete caption in the answer")
 
 
 def _palette(value, cap: int):
@@ -162,8 +182,6 @@ def tidy_caption(text: str, keep_bboxes: bool = True):
     answer holds no JSON object.
     """
     data = _parse(text)
-    if not isinstance(data, dict):
-        raise ValueError("the answer is JSON but not an object")
     notes = []
     ratio = _text(data.get("aspect_ratio"))
     unknown = [k for k in data if k not in (

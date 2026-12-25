@@ -24,9 +24,10 @@ wire into the music model's two separate inputs), plus a generic preset.
 ## Features
 
 - **OpenAI mode**: works with LM Studio (`/v1`) and vLLM (`--api ... /v1`).
-- **No model picking**: leave `model` on `(auto)` and the node automatically
-  uses the chat model loaded at your address (text-encoder / embedding models
-  are skipped). Nothing to type.
+- **No model picking**: leave `model` on `(auto)`. The node then takes the model
+  **loaded** in LM Studio; if none is, the last one that answered at this
+  address; and only then the first chat model of the list. On vLLM, what is
+  listed is what is loaded. Text-encoder and embedding models are skipped.
 - **Model dropdown**: the `model` field itself is a list, chat models on top.
   It holds **every model on the server, loaded or not** — LM Studio's own API is
   asked for the whole catalogue, so you can switch between the models you have
@@ -35,7 +36,8 @@ wire into the music model's two separate inputs), plus a generic preset.
   and the one to leave alone; `✏️ type a name…` opens a box, filled with the
   current name, for anything the list does not have — a remote model, a proxy
   alias, a name that does not exist yet. The list refreshes when you change
-  `base_url` or `api_key`, and **🔄 Refresh the model list** re-reads it.
+  `base_url` or `api_key`; **🔄 Refresh the model list** re-reads it, and says
+  which model `(auto)` stands for right now.
 - **Text boxes**:
   - `global_directives` – your own global rules, applied on top of the system
     prompt for **every** target model (e.g. "always add cinematic lighting").
@@ -43,8 +45,9 @@ wire into the music model's two separate inputs), plus a generic preset.
   - `system_prompt` – the LLM "card" (how to write the prompt; preset per model).
   - `user_prompt` – your chat message / idea.
 - **Target model dropdown** – pick the generator; its English preset auto-loads
-  into `system_prompt` and stays **fully editable**. (Leave `system_prompt`
-  empty to always use the current preset.)
+  into `system_prompt` and stays **fully editable**. A card you have changed is
+  never replaced without asking. Leave `system_prompt` **empty** to always use
+  the preset of the target model: the box then stays empty, whatever you pick.
 - **Sampling controls**: `temperature`, `top_p`, `top_k`, `min_p`,
   `repeat_penalty`, `seed` (with `control_after_generate`). `min_p` and the
   repetition penalty each have their own on/off switch.
@@ -69,29 +72,22 @@ wire into the music model's two separate inputs), plus a generic preset.
   image* is the one exception: it follows the words or the language you asked
   for, or the language the input image already uses, and falls back to English
   when you named neither.
-- **Thinking control** (`auto` / `off` / `on` / `on - low…xhigh effort`): `off`
-  states "no thinking" in every dialect at once — `/no_think` +
-  `enable_thinking=false` (**Qwen3.x**, GLM), `thinking=false` (**DeepSeek
-  V3.1+** on vLLM/SGLang), and the **non-thinking model alias** for DeepSeek.
-  The ` /no_think` trigger goes only to the templates that read it — Gemma,
-  Mistral, Llama, gpt-oss, MiniMax & co get the switches alone.
-  The `on - … effort` entries are thinking ON **plus a level** — the dial
-  **Qwen3.8** added on top of the on/off switch — *translated to what each
-  family reads*: `reasoning_effort` capped at `xhigh` for Qwen3.8, at `high` for
-  DeepSeek and gpt-oss, a `thinking_budget` token cap for Qwen3.x before 3.8,
-  and nothing at all for the families without a dial. Gemma has no thinking mode
-  → use `auto`/`off`. See
-  [Thinking levels (Qwen3.8 and co)](#thinking-levels-qwen38-and-co) and
-  [Real "no think" (DeepSeek & co)](#real-no-think-deepseek--co).
+- **Thinking control** (`auto` / `off` / `on` / `on - low…xhigh effort`): one
+  setting, translated into what the model at hand understands — Qwen3 to Qwen4,
+  DeepSeek, GLM, gpt-oss, Gemma 4 and **Mistral** (Small 4, Medium 3.5, Large 4,
+  NemoChonk, Magistral, Ministral Reasoning), on vLLM and on LM Studio. A level
+  the model does not have becomes the nearest one it has, and the node says so.
+  See [Thinking, model by model](#thinking-model-by-model).
 - **`no_think_model`** (optional): the model alias called **instead** when
   thinking is `off`. Empty = auto.
 - **Custom cut tag(s)** (`strip_before_tag`): everything **up to and including**
-  the tag is removed from the output. Default `</think>,</mm:think>` strips a
-  model's reasoning block (the second one is MiniMax M3's tag). You can list
+  the tag is removed from the output. Default `</think>,</mm:think>,[/THINK]`
+  strips a model's reasoning block (the second one is MiniMax M3's tag, the third
+  Mistral's, always looked for even when it is not listed). You can list
   **several tags separated by commas**
   (e.g. `</think>,</thinking>,</reasoning>`) — the comma is only a separator,
   and whichever tag ends furthest into the text is used as the cut point. This
-  is the robust safety net for hiding thinking.
+  is the robust safety net for hiding thinking. Empty = keep everything.
 - **Story mode** (`story_mode` + `story_sheet`): for a series of images that
   tells one story. The node keeps a **sheet** — each character's looks, outfit
   and accessories, the setting, the scene, the style — and `user_prompt` becomes
@@ -123,9 +119,10 @@ wire into the music model's two separate inputs), plus a generic preset.
   of `max_tokens`: raise it if the node reports a sheet with no prompt.
 - **Sequence mode** (`prompt`, `prompt_2`, `prompt_3`...): one long video made
   of several clips, **one prompt per clip**. `prompt` is video 1; wire
-  `prompt_2` and a `prompt_3` socket appears, up to 16. The number of videos is
-  the number of outputs wired to an **active** node: a video whose nodes are
-  bypassed (Ctrl+B) or muted (Ctrl+M) is not counted, even when wired.
+  `prompt_2` and a `prompt_3` socket appears, up to 16. Every output wired to an
+  **active** node gets its prompt. A video whose nodes are bypassed (Ctrl+B) or
+  muted (Ctrl+M) is not written: it keeps the prompt it already had, and its
+  place in the story. Pulling its wire takes it out.
   Write the whole story in `user_prompt` ("video 1 ... video 2 ..."). The LLM
   first writes a **bible** (each character, place, object, sound and style)
   and a **plan** (what happens in each video), then each prompt on its own, in
@@ -142,7 +139,9 @@ wire into the music model's two separate inputs), plus a generic preset.
   cut on "video 1 / video 2...": what comes before video 1 and a sentence
   about every video ("9 seconds per video") go into each one. After editing
   the sheet by hand, queue with a new seed so the node runs again (the sheet
-  is not an input). Each prompt is written out of `max_tokens`: a clip
+  is not an input): the bible and the plan are followed as you left them. To
+  keep a prompt you corrected yourself, leave its number out of
+  `rewrite_videos`. Each prompt is written out of `max_tokens`: a clip
   with several shots needs more than a single image prompt. With only `prompt`
   wired, the node works as before.
 - **Conversation memory**: `keep_history` for multi-turn chat,
@@ -201,17 +200,18 @@ wire into the music model's two separate inputs), plus a generic preset.
   cards; a format with no reference labels only uses it to keep names, looks and
   voices consistent. Left unconnected, the node sends exactly what it sent
   before. Suggested by @skaf777 in #12.
-- **Video input** (`video` socket + the `video_*` widgets): connect the `IMAGE`
-  batch a video loader outputs and the node **samples frames out of it** and
-  shows them to the vision model, labelled `<Video 1> frame 3 of 8`. That is the
-  cure for the model inventing a clip it never saw.
+- **Video input** (`video` socket + the `video_*` widgets): connect the `VIDEO`
+  of ComfyUI's own **Load Video**, or the `IMAGE` batch another loader outputs,
+  and the node **samples frames out of it** and shows them to the vision model,
+  labelled `<Video 1> frame 3 of 8`. That is the cure for the model inventing a
+  clip it never saw.
 
   | Widget | What it does |
   |---|---|
   | `video_stride` | keep 1 frame out of N (`4` by default) |
   | `video_max_frames` | hard cap, spread over the **whole** clip — `8` by default, `0` = send no frame at all |
   | `video_frame_size` | longest side per frame: `512`, `384`, `256`, `128`, `768`, `1024 px`, `original` |
-  | `video_fps` | the clip's frame rate; set it and each frame gets its real `MM:SS.mmm` timestamp, so H3's `At 00:02.400` lands on a real time. `0` = unknown |
+  | `video_fps` | the clip's frame rate; set it and each frame gets its real `MM:SS.mmm` timestamp, so H3's `At 00:02.400` lands on a real time. `0` = the file's own rate for a `VIDEO`, unknown for an `IMAGE` batch |
   | `video_role` | what the video is *for* (see below) |
 
   The cap thins the strided selection **evenly across the clip** instead of
@@ -247,13 +247,12 @@ wire into the music model's two separate inputs), plus a generic preset.
   in, so the Flux/SDXL/Wan model further down the graph gets the VRAM back.
   It uses LM Studio's own API, which lives next to the `base_url` you typed
   (`http://localhost:1234/v1` → `POST http://localhost:1234/api/v1/models/unload`
-  with `{"instance_id": …}`), so an **LM Studio 0.3.30+** is required — an older
+  with `{"instance_id": …}`), so **LM Studio 0.4.0+** is required — an older
   build or a vLLM server answers `404` and the node just prints a line, the
-  prompt is never affected. Every instance of that model is unloaded, and the
-  unload also happens when the request **fails**: a model loaded by a run that
-  then died is exactly the one still sitting on the memory you need. Leave it
-  **off** while you iterate on a prompt — reloading costs several seconds (or
-  minutes, on a big model) on every run.
+  prompt is never affected. Every instance of that model is unloaded. A run that
+  **fails** leaves the model in memory: it is one you are about to launch again.
+  Leave the switch **off** while you iterate on a prompt — reloading costs
+  several seconds (or minutes, on a big model) on every run.
 - **`context_length` + `context_slots`** (LM Studio only, `0` = leave its own
   settings alone): how much memory the model books when the node loads it. This
   is the VRAM knob, and it is **not** the prompt size — LM Studio reserves
@@ -274,21 +273,41 @@ wire into the music model's two separate inputs), plus a generic preset.
   reservation for nothing) is what stops it. The size is **fixed when the model
   loads**, so a copy already in memory at another size is unloaded and loaded
   again — the node says so in the console.
-- **Server status dot + `on_llm_offline`**: a dot at the right of the node's
-  title is **green** when the LLM answers at `base_url`, **red** when it does
-  not (checked every 10 s, grey until the first check). When a run finds the
-  server off, the workflow no longer gets an error text as its prompt:
-  - `reuse last prompt` (default): sends the last prompt this node wrote for
-    this target model. It is saved in `last_prompts.json`, so it survives a
-    ComfyUI restart. On a node that has never produced one, the run stops.
+- **Server status**: a dot at the right of the node's title is **green** when the
+  LLM answers at `base_url`, **red** when it does not, **orange** when it answers
+  but refuses the API key, and grey until the first check or while the LLM is
+  switched off. Checked every 10 s. Nodes 2.0 shows the same as a small label
+  above the node.
+- **`on_llm_offline`**: what the node sends on when the server is off.
+  - `reuse last prompt` (default): the last prompt this node wrote for this
+    target model, in this workflow. It is kept on disk, so it survives a ComfyUI
+    restart. On a node that has never produced one, the run stops.
   - `pass user_prompt through`: sends your `user_prompt` as typed, for when it
     is already a prompt that the LLM only improves.
   - `stop with an error`: the run stops.
 
   Either way a warning toast pops up, the on-node preview starts with
   `⚠ LLM OFFLINE`, and `raw_response` says why. A fixed seed does not keep the
-  stand-in cached: the node runs again on the next queue. A server that is up
-  but too slow (`timeout`) is still an error, not an offline server.
+  stand-in cached: the node runs again on the next queue.
+- **An error stops the run.** When the server refuses the request, does not
+  finish within `timeout`, or sends back no prompt, ComfyUI shows the reason and
+  nothing goes down the graph: an error text never reaches the image model, and
+  is never cached. **Cancel** stops the LLM at once, in the middle of a sequence
+  too.
+- **Your API key stays out of your files.** Type it once in `api_key`: ComfyUI
+  keeps it on this computer, for this address only, and the box shows a
+  placeholder, `(saved key #3f9a2c1b)`. The placeholder is what the workflow and
+  the images carry; on another computer, or pointed at another server, it gives
+  nothing. `lm-studio` and the like are no secret and stay as they are. A
+  workflow saved with a key in clear is cleaned as you open it — save it to clean
+  the file. **Images and workflows made before still hold the key they were made
+  with**: if you have shared some, change the key.
+- **The final prompt is written into the image.** ComfyUI saves the workflow,
+  hence your idea, but not what the LLM made of it. The node adds it as a `coco`
+  text next to `prompt` and `workflow`: the prompt, the negative, the target
+  model and the name of the LLM, for every coco node of the workflow. It works
+  with every node that saves ComfyUI's metadata (Save Image, Save Video), and
+  **Load Image + Prompt** reads it back.
 - **LLM on/off switch** (`enabled`, last on the node): **off**, the LLM is
   never called and your `user_prompt` goes out unchanged as `prompt` and
   `raw_response`; the dot turns grey and the preview starts with `⏻ LLM OFF`.
@@ -315,7 +334,9 @@ Outputs:
 - `prompt` – the cleaned text (after the cut tag, **no thinking**). It is a
   `STRING`, so you can wire it into a CLIP Text Encode, an API node, **or any
   Text / Show-Text / Text-Preview node**.
-- `raw_response` – the full untouched answer (for debugging the thinking).
+- `raw_response` – the full answer, reasoning included (between `<think>` tags when
+  the server sends it apart). For debugging, and for the
+  [Negative prompt](#fifth-node-negative-prompt-for-coco) node.
 - `story_sheet` – the story sheet as it stands after the run (empty when
   `story_mode` is off).
 - `prompt_2` ... `prompt_16` – the prompts of videos 2 to 16 (sequence mode).
@@ -345,12 +366,15 @@ Supported sources, tried most-explicit first:
 | 1 | **Civitai `extraMetadata`** | JSON blob with explicit `prompt` / `negativePrompt`, at the workflow root **or** under `extra` |
 | 2 | **A1111 / Civitai block** | PNG `parameters` chunk, or EXIF `UserComment` (0x9286, `UNICODE\0` + UTF-16) |
 | 3 | **ComfyUI API graph** | PNG `prompt` chunk, or JSON in EXIF |
-| 4 | **ComfyUI UI graph** | PNG `workflow` chunk (widget values, best-effort) |
+| 4 | **coco's own note** | PNG `coco` chunk, for an image whose graph leads nowhere |
+| 5 | **ComfyUI UI graph** | PNG `workflow` chunk (widget values, best-effort) |
 
 For ComfyUI graphs the positive prompt is found by **following the sampler's
 `positive` link** and walking through passthrough nodes (ControlNet,
-ConditioningCombine, primitives…). Grabbing "the first `CLIPTextEncode`" would
-frequently return the *negative* prompt instead.
+ConditioningCombine, primitives, text joiners, Flux's guiders…). Grabbing "the
+first `CLIPTextEncode`" would frequently return the *negative* prompt instead.
+When the link leads to coco, you get the prompt the LLM **wrote**, not the idea
+you typed. When only a negative can be found, `positive` stays empty.
 
 `image_path` (optional) overrides the dropdown to read any file on disk.
 
@@ -388,9 +412,10 @@ falls back to the estimate and says so in the report instead of erroring out.
 
 **`token_limit`** turns the count into a budget: the report says how many
 tokens are left, or how far over you are — in red. `0` disables it. Use `75`
-for a CLIP chunk. When counting through CLIP, going past 75 also prints how
-many chunks the encoder will split the prompt into, which is the thing that
-quietly weakens a long prompt.
+for a CLIP chunk. When counting through a CLIP-L, CLIP-G or CLIP-H, going past
+75 also prints how many chunks the encoder will split the prompt into, which is
+the thing that quietly weakens a long prompt. T5, Qwen and the other long
+encoders read the text in one piece, so they get no such warning.
 
 The CLIP count works out of the box on CLIP-L, CLIP-G, T5 and anything added
 later: the padding and the start/end markers are measured from the encoder
@@ -408,6 +433,29 @@ Take this one unless you specifically need an exact count.
 
 ---
 
+## Fifth node: `Negative prompt (for coco)`
+
+Builds the negative prompt of the models that take one — **Anima, Illustrious,
+SDXL, Wan 2.2** — out of three parts, without saying anything twice:
+
+- `preset` – the negative recommended for the model (Anima's and Illustrious's
+  model cards, Wan 2.2's own configuration; the usual words for SDXL);
+- `extra` – your own words;
+- `raw_response` – wire coco's output of that name: what you asked to avoid
+  ("no hat, no text"), as the LLM wrote it. On these four cards it goes on a
+  `Negative prompt:` line, which the node cuts out of `prompt` — left there, it
+  would ask the image model for exactly what you wanted to avoid.
+
+`video` picks the video in sequence mode. Wire `negative` to the text of your
+negative CLIP Text Encode. A negative only counts with CFG above 1.
+
+On the Anima, Illustrious and SDXL cards, coco also escapes the parentheses that
+belong to a name — `frieren (sousou no frieren)` becomes
+`frieren \(sousou no frieren\)` — so that ComfyUI does not take them for a
+weight. Real weights, `(red hat:1.2)`, are left alone.
+
+---
+
 ## Install
 
 1. Copy the **`comfyui-llm-prompt-studio`** folder into
@@ -416,8 +464,7 @@ Take this one unless you specifically need an exact count.
 3. No `pip install` needed (the node only uses the standard library; PIL/torch,
    used for the optional image input, already come with ComfyUI).
 
-The node appears under **Add Node → LLM Prompt Studio**, named
-**“LLM Prompt Studio (LM Studio / vLLM)”**.
+The node appears under **Add Node → LLM Prompt Studio**, named **coco**.
 
 ---
 
@@ -435,7 +482,8 @@ The node appears under **Add Node → LLM Prompt Studio**, named
 vllm serve Qwen/Qwen3-8B --port 8000          # add --api-key YOURKEY if you want auth
 ```
 1. `base_url` = `http://localhost:8000/v1`.
-2. `api_key` = your `--api-key` (or leave default if none).
+2. `api_key` = your `--api-key` (or leave default if none). It is with the
+   advanced settings.
 3. Leave `model` on `(auto)`, or pick one in the list.
 
 ### Then
@@ -454,17 +502,15 @@ vllm serve Qwen/Qwen3-8B --port 8000          # add --api-key YOURKEY if you wan
   *randomize* is what makes it write a new one every run. Inside a single
   workflow you never need this: wire the one `prompt` output to both passes'
   text encoders and the LLM is called once.
-- **Thinking / Qwen3.x**: with `thinking = off`, the node appends `/no_think`
-  and asks vLLM to disable the reasoning template. Even if a model still emits a
-  `<think>…</think>` block, the `strip_before_tag` cleanup removes it from
-  `prompt`. For models that use other reasoning tags, list them all
-  comma-separated, e.g. `</think>,</thinking>,</reasoning>`.
-- **An empty prompt is reported, never returned.** A thinking model that runs
-  out of budget answers with a reasoning block and nothing else — the cut tag
-  then leaves an empty string, and an empty prompt silently poisons the image
-  node below. The node says so instead, naming `finish_reason = length` when
-  that is what happened, and puts the reasoning it did get on `raw_response`.
-  Raise `max_tokens`, drop to a lower effort level, or turn thinking off.
+- **Thinking stays out of `prompt`**, whatever the setting: servers that send the
+  reasoning apart are read as such, and a block written inside the answer is cut
+  by `strip_before_tag`. For a model with other tags, list them all separated by
+  commas, e.g. `</think>,</thinking>,</reasoning>`.
+- **An empty prompt stops the run.** A thinking model that runs out of budget
+  answers with a reasoning block and nothing else. The node says so, with the
+  last words it did write, instead of handing an empty prompt to the image model.
+  Raise `max_tokens`, pick a lower level, or turn thinking off. An answer that
+  was cut **after** the prompt began goes through, with a warning.
 - **Ideogram 4 (4.0, 4.6 Dev, hosted 4.5 / 4.6) reads JSON, not sentences.**
   It was trained on JSON captions only; a plain sentence fed to the local model
   renders poorly and trips its safety filter. Pick one of the two
@@ -483,14 +529,14 @@ vllm serve Qwen/Qwen3-8B --port 8000          # add --api-key YOURKEY if you wan
     and colours and fills in the rest.
   - **The aspect ratio is yours to give.** Boxes are fractions of the frame, so
     put the ratio in the idea (`16:9`, `2:3`, `1024x1536`) and give the latent
-    the same one; the console prints the ratio the LLM planned for. The node
+    the same one; the node says which ratio the LLM planned for. It
     drops the `aspect_ratio` key itself, as Ideogram's code does.
   - **The node tidies the answer**: ```` ```json ```` fences and chatter around it
     go, keys are put in the trained order (the model reads key order), colours
     become uppercase `#RRGGBB`, boxes are clamped to 0–1000 and put the right
     way round, unknown keys are dropped, and the whole is minified with accents
     kept as they are. An answer with no JSON in it goes on as written, with a
-    note in the console.
+    warning on screen.
   - The card is long (Ideogram's own prompt, about 7,000 tokens): keep thinking
     **off**, as Ideogram runs it, and raise `max_tokens` for a poster with a lot
     of text.
@@ -500,9 +546,9 @@ vllm serve Qwen/Qwen3-8B --port 8000          # add --api-key YOURKEY if you wan
   **It does not work on a vLLM server running speculative decoding** (a draft
   model or n-gram proposer): vLLM itself refuses it with
   `The min_p and logit_bias sampling parameters are not yet supported with
-  speculative decoding` and generates nothing. That is a property of how the
-  server was launched, not of the model — either restart vLLM without the
-  speculative config, or turn `enable_min_p` off and filter with `top_p` /
+  speculative decoding`. The prompt is then written without it, and the node
+  says so. That is a property of how the server was launched, not of the model —
+  either restart vLLM without the speculative config, or filter with `top_p` /
   `top_k`.
 - **top_k / repeat_penalty** are sent as top-level fields. Both
   `repetition_penalty` (vLLM) and `repeat_penalty` (LM Studio/llama.cpp) are
@@ -516,12 +562,12 @@ vllm serve Qwen/Qwen3-8B --port 8000          # add --api-key YOURKEY if you wan
   at the bottom of the node, **`enable_min_p`** and **`enable_repeat_penalty`**,
   are the manual override: off means the field is never sent whatever the
   slider says, so a tuned value can stay parked there while you talk to a
-  backend that refuses it. If a 400/422 — or a **500**, which is how a chat
-  template refusing one of these values surfaces — still comes back, the node
-  **retries once without every extension** —
-  including the thinking switches — and prints exactly what it dropped. You get
-  an answer instead of a dead end; the cut tag still strips any reasoning block
-  the retry let through.
+  backend that refuses it. If the server still refuses the request, the node
+  reads which field it names, drops **that one only** and asks again; it
+  remembers it for 10 minutes. Only when the server names nothing does the node
+  ask once more without any extension. Either way you are told on screen what
+  the prompt was written without. A **500** is treated the same way: it is how a
+  chat template refusing a value surfaces.
 - **Multi-turn**: turn on `keep_history`. Each queued run appends a turn, and
   `max_history_turns` controls how many past turns are remembered (context
   depth). Flip `reset_history` on (and queue once) to wipe the memory. What is
@@ -547,138 +593,117 @@ vllm serve Qwen/Qwen3-8B --port 8000          # add --api-key YOURKEY if you wan
 
 ---
 
-## Thinking levels (Qwen3.8 and co)
+## Thinking, model by model
 
-Qwen3.8-Flash-Next thinks **by default** and exposes a *reasoning effort* dial
-instead of a plain on/off: `low`, `medium`, `xhigh` (its own default). The
-`thinking` widget carries it — `on - low effort`, `on - medium effort`,
-`on - high effort`, `on - xhigh effort` — next to `enable_thinking: true`, so
-one entry states the mode and the depth at once. `on (force thinking)` sends no
-level and leaves the model on its own default.
+There is no standard for this. Each family has its own switch, and none politely
+ignores a value it does not know: a Qwen3.8 asked for `reasoning_effort: "high"`
+answers **HTTP 500**, a Mistral on vLLM refuses any request that carries
+`chat_template_kwargs`. So the node finds out what the model is and says it the
+right way. `auto` sends nothing at all: the model does what it does by default.
 
-### The level is translated, never forwarded blindly
+| Model | `off` | `on - low / medium / high / xhigh` | How |
+|---|---|---|---|
+| **Qwen4** | yes | low / high / high / xhigh | `enable_thinking` + `reasoning_effort` |
+| **Qwen3.8**, Flash-Next | yes | low / medium / xhigh / xhigh | `enable_thinking` + `reasoning_effort` |
+| **Qwen3.5 to 3.7** | yes | a cap of 1024 / 4096 / 16384 / 32768 tokens | `enable_thinking` + `thinking_budget` |
+| **Qwen3** (April 2025) | yes | same caps | same, + ` /think` or ` /no_think` after your idea |
+| Other Qwen, QwQ, MiniMax, Kimi, other GLM | if its template can | no levels: just on | `enable_thinking` |
+| **GLM-4.5, 4.6** | yes | no levels: just on | `enable_thinking`, + ` /nothink` when off |
+| **DeepSeek** | yes | low / medium / high / high | `thinking` + `reasoning_effort`, + the `deepseek-chat` alias when off |
+| **gpt-oss** | no: low | low / medium / high / high | `reasoning_effort` |
+| GPT, o-series, Phi-3 and 4, Grok | if its template can | low / medium / high / high | `reasoning_effort` |
+| **Gemma 4** | yes | no levels: just on | `enable_thinking` |
+| **Mistral Small 4, Medium 3.5, Leanstral 1.5** | yes | high, whatever the level | `reasoning_effort` `none` or `high` |
+| **Mistral Large 4** | no: low | low / medium / high / high | `reasoning_effort` |
+| **NemoChonk** (Mistral 5 preview) | no: low | low / high / high / max | `reasoning_effort` |
+| **Magistral, Ministral 3 Reasoning** | yes | no levels: just on | Mistral's own thinking instructions, added to the system prompt |
+| Older Mistral, Codestral, Devstral, Mixtral... | never think | nothing sent | — |
+| A Mistral it does not know | tries `none`, then low | tries the level, then `high` | `reasoning_effort` |
+| **A name that tells nothing** | tries | low / medium / high / high | all the switches, + ` /think` or ` /no_think` |
 
-The rungs are **not the same from one family to the next**, and a family does
-not politely ignore a rung it does not know: a Qwen3.8 asked for
-`reasoning_effort: "high"` answers **HTTP 500** — its ladder stops at `xhigh`.
-So the node reads the model name and sends what that family actually
-understands:
-
-| Family (by model name) | What goes out | Rungs |
-|---|---|---|
-| **Qwen3.8** — `qwen3.8*`, `*flash-next*` | `reasoning_effort`, top level **and** in `chat_template_kwargs` | `low` · `medium` · `xhigh` — **`high` → `xhigh`** |
-| **DeepSeek** — `*deepseek*` | `reasoning_effort` (+ its `thinking: {"type": "enabled"}` block) | `low` · `medium` · `high` (its default) — **`xhigh` → `high`** |
-| **gpt-oss, Phi, o-series** | `reasoning_effort` | `low` · `medium` · `high` — **`xhigh` → `high`** |
-| **Qwen3.x before 3.8** — `qwen3*`, `qwen-3*` | `chat_template_kwargs: {thinking_budget: N}` — a token **cap** on the thinking block, its only dial | 1024 · 4096 · 16384 · 32768 tokens |
-| **No dial** — other Qwen (2.5, VL), QwQ, GLM, MiniMax | *nothing* — the level only means "thinking ON" | — |
-| **Unknown name** — `local-model`, a renamed GGUF | `reasoning_effort` (the widest bet) | `low` · `medium` · `high` |
-
-Two dials are never sent together: Qwen3.8-max answers with an error when
-`reasoning_effort` and `thinking_budget` both arrive.
-
-Everything is printed, so the translation is never a mystery:
-
-```
-[LLMPromptStudio] Qwen3.8-27B (qwen3.8) has no 'high' rung: reasoning_effort = xhigh
-[LLMPromptStudio] qwen3-8b: Qwen3.x has no effort dial, sending thinking_budget = 4096 tokens (…)
-[LLMPromptStudio] glm-4.6 has no reasoning-depth dial; the level only says thinking ON
-```
-
-And if a template refuses a value anyway, the [retry](#notes--tips) catches it:
-a chat template raising inside the server is reported as **500**, not 400, so
-500 is retried too — once, without the extension fields, and the console names
-what it dropped.
-
-**A level costs output tokens.** Thinking is spent from the same `max_tokens`
-budget as the prompt, so `xhigh` with `max_tokens = 256` returns a reasoning
-block and no prompt. The node names that failure instead of handing an empty
-string down the graph.
-
-Flash-Next also dropped the ` /think` and ` /no_think` soft switches, so the
-node keeps the trigger out of its requests and lets `enable_thinking` +
-`reasoning_effort` carry the mode — same treatment as every other family that
-does not implement it, see
-[Who gets the ` /no_think` trigger](#who-gets-the-no_think-trigger):
+`on (force thinking)` turns thinking on and leaves the depth to the model. When a
+level is replaced by another one, or when a model cannot stop thinking, the node
+says so on screen, once. What was really sent is in the console:
 
 ```
-[LLMPromptStudio] Qwen3.8-Flash-Next has no /think trigger (Flash-Next); the thinking switches carry the mode alone
+[coco] thinking 'on - xhigh effort' for mistral-large-4 (mistral large 4): {"reasoning_effort": "high"}
+[coco] note: this Mistral has no level 'xhigh': asked for high
 ```
 
-Its third switch, `preserve_thinking`, decides whether thinking blocks from
-**past** turns stay in the conversation. The node needs no widget for it: the
-history it keeps stores the **cleaned** answer, so there is never a reasoning
-block in it to preserve.
+### How the model is recognised
+
+By its name first (`qwen3.8-27b`, `Mistral-Small-4-119B`), then by what the
+server says of it: the path vLLM loaded, or the architecture LM Studio reads in
+the file. An alias such as `my-server-main` is recognised that way. If the server
+hides the path too, a Mistral still gives itself away — vLLM's refusal names the
+Mistral tokenizer — and the node asks again in Mistral's own way. What a server
+turned out to accept is remembered for 10 minutes, so the detour is made once.
+
+### On LM Studio
+
+LM Studio **0.4.0+** lists what each model can do (`capabilities.reasoning`): the
+node takes the nearest level from that list instead of guessing. It ignores
+`chat_template_kwargs`, so off is asked for with `reasoning_effort: "none"`.
+
+### On vLLM with a Mistral
+
+Launch the server with `--reasoning-parser mistral`: without it the reasoning may
+come back mixed into the answer. Mistral's own model cards recommend:
+
+| Model | `temperature` | `top_p` | `min_p` |
+|---|---|---|---|
+| Mistral Large 4 | 1.0 | 0.95 | — |
+| Mistral Small 4, Medium 3.5, thinking | 0.7 | 0.95 | — |
+| Mistral Small 4, Medium 3.5, not thinking | 0.0 to 0.7 | 1.0 | — |
+| NemoChonk | 1.0 | 1.0 | 0.005 |
+| Ministral 3 Reasoning | 1.0 | 0.95 | — |
+| Magistral Small | 0.7 | 0.95 | — |
+
+None of them uses `top_k`, which is 20 on the node by default: set it to `0` to
+stay on Mistral's settings.
+
+### Good to know
+
+- **A level costs output tokens.** Thinking is spent from the same `max_tokens`
+  as the prompt: `xhigh` with `max_tokens = 256` returns no prompt at all.
+- **DeepSeek thinks unless told not to**, and ignores your sampling settings
+  while it does. With `off`, the node calls `deepseek-chat` instead, **only if
+  the server really serves that name**: a local file keeps its own name and gets
+  the switches.
+- **`no_think_model`** (advanced) overrides all of it when thinking is `off`: type
+  the exact alias your server exposes and that one is called.
+- ` /think` and ` /no_think` are only added for the first Qwen3 and for names that
+  tell nothing. A template that does not know them leaves the word inside your
+  idea, where the model takes it for one more thing to write about.
+- Thinking blocks are never kept in the history: it stores the cleaned answer.
 
 ---
 
-## Real "no think" (DeepSeek & co)
+## Files kept on your computer
 
-A request that says nothing about reasoning is **not** neutral. DeepSeek-style
-servers (the official API, `ds4`, and most local re-implementations) read the
-**absence** of the thinking field as *thinking ON* — so "just don't ask for it"
-silently gives you a reasoning model. Worse: in thinking mode these backends
-**ignore your sampling settings**, which is exactly what you don't want for
-prompt writing.
+In `ComfyUI/user/__llm_prompt_studio/`, a folder ComfyUI does not serve to the
+browser:
 
-`thinking = off` therefore states it in every dialect at once:
+| File | What is in it |
+|---|---|
+| `api_keys.json` | the keys you typed, each with the address it is for — **in clear**, readable by your user account only |
+| `last_prompts.json` | the last prompt of each node, for when the server is off |
+| `sequences.json` | the prompts of each sequence |
+| `last_models.json` | the last model that answered at each address |
 
-| Lever | Sent as | Understood by |
-|-------|---------|---------------|
-| Non-thinking **model alias** | `model: "deepseek-chat"` | DeepSeek API / ds4 — **the one that always wins** |
-| Chat-template switch | `chat_template_kwargs: {enable_thinking: false, thinking: false}` | Qwen3.x, GLM (`enable_thinking`) · DeepSeek V3.1+ on vLLM/SGLang (`thinking`) |
-| Reasoning block | `thinking: {"type": "disabled"}` | DeepSeek-compatible proxies |
-| Prompt trigger | ` /no_think` appended to your idea | Qwen3.x and GLM chat templates — **skipped** for every family that does not implement it |
+You can delete any of them while ComfyUI is stopped. Without `api_keys.json`,
+the keys have to be typed again.
 
-The alias swap is **automatic and safe**: a DeepSeek model is switched to
-`deepseek-chat` **only if the server actually serves that name** (checked via
-`/models`). A local GGUF loaded as `deepseek-v3.2-exp` keeps its name and gets
-the flags only — no renaming, no 404. What happened is printed in the console:
+---
 
-```
-[LLMPromptStudio] no think: deepseek-reasoner -> deepseek-chat
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
 ```
 
-### Who gets the ` /no_think` trigger
-
-It is a **chat-template rule, not a protocol**: a template that does not
-implement it leaves the word inside your idea, where the model takes it for one
-more thing to write about. The model name is the only clue available, so the
-node sorts it in that order:
-
-1. **Flash-Next** (`qwen3.8-flash-next`, quants included) → no trigger. It
-   dropped the soft switches; `enable_thinking` + `reasoning_effort` carry the
-   mode.
-2. **`qwen` or `glm` in the name** → trigger. Checked *before* the list below,
-   so a Qwen3 quant whose file name happens to carry "llama" is still a Qwen3.
-3. **A family known not to read it** → no trigger: `gemma`, `mistral`
-   (+ `ministral`, `magistral`, `devstral`, `codestral`, `pixtral`), `llama`,
-   `nemotron`, `phi`, `gpt-` (gpt-oss included), `granite`, `command-`,
-   `gemini`, `claude`, `minimax`. Either they have no thinking mode at all, or
-   their reasoning is driven by something else (`reasoning_effort` for gpt-oss
-   and Phi, a system-prompt line for Nemotron), or it is simply on by default
-   with nothing to flip (MiniMax M2/M3 and its interleaved thinking).
-4. **DeepSeek** → no trigger, the alias and `thinking: {"type": "disabled"}` do
-   the job.
-5. **Anything else**, including an opaque or renamed GGUF (`local-model`,
-   `my-fine-tune-v2`) → **trigger**. That default is deliberate: an unnamed
-   local model is more often a Qwen3 than not, and the trigger is the only lever
-   left on a server that hands `chat_template_kwargs` to nobody.
-
-Whatever the outcome, the chat-template switches are sent to **everyone** — the
-trigger is only the second belt. What was decided is printed:
-
-```
-[LLMPromptStudio] gemma-3-27b-it has no /think trigger ('gemma' family); the thinking switches carry the mode alone
-```
-
-**`no_think_model`** (optional, last widget) overrides all of it: type the exact
-alias your server exposes (e.g. `deepseek-chat`, `my-chat-alias`) and it is
-called whenever thinking is `off`. It also forces the DeepSeek behaviour for
-servers whose model names don't contain "deepseek".
-
-> For **code** work outside ComfyUI, keeping thinking on is usually better — the
-> reason to kill it is sampling control, which only matters for writing. Two
-> profiles, two configs.
+They need neither ComfyUI nor an LLM (a small fake server stands in for it), nor
+anything to install: three of them are skipped without `Pillow`.
 
 ---
 
@@ -692,7 +717,8 @@ servers whose model names don't contain "deepseek".
   when there are several.
 - Illustrious-XL — Danbooru-tag conventions, `masterpiece, best quality`,
   **no** Pony `score_9` tags.
-- SDXL — natural language + light tags, SDXL-safe weights, `BREAK`.
+- SDXL — natural language + light tags, SDXL-safe weights. No `BREAK`: ComfyUI
+  has no such keyword and would read it as a word.
 - Qwen-Image 2.1 (both cards) — Qwen's **own prompt-rewriting checkpoints**
   (`Qwen-Image-2.1-PE-T2I` and `-PE-I2I`), whose system prompts ship in
   [QwenLM/Qwen-Image-2.1 → `prompt_rewrite/prompts/`](https://github.com/QwenLM/Qwen-Image-2.1/tree/main/prompt_rewrite/prompts).
@@ -852,3 +878,17 @@ servers whose model names don't contain "deepseek".
 > Krea" collaboration). **Klein 9b** is read as FLUX.2 [klein] 9B. If you meant
 > different checkpoints, just edit the preset text — the node logic is
 > model-agnostic.
+
+---
+
+## Licence
+
+The code and the texts written for this project are under the
+[MIT licence](LICENSE).
+
+Some prompt cards hold texts from other projects, which stay under their own
+licences: Ideogram 4 and MOSS-Image (Apache 2.0), **MiniMax H3** and **MiniMax H3
+Image** (MiniMax's community licences, which leave out the European Union, the
+United Kingdom, South Korea and the United States) and **Qwen-Image 2.1**
+(non-commercial use only). The details are in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
